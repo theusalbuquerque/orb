@@ -286,7 +286,33 @@ def signature(key: str, secret: str, timestamp: str) -> str:
     return base64.b64encode(hmac.new(secret.encode(), payload.encode(), hashlib.sha1).digest()).decode()
 
 
-def parse_match(data: dict):
+def _sense_timing(item, sample_duration_ms):
+    # Optional provider metadata; align the match to the start of the sample.
+    def millis(key):
+        value = item.get(key)
+        if type(value) is int:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 10:
+            return int(value)
+        return None
+
+    duration = millis("duration_ms")
+    if duration is None or not 0 < duration <= 86_400_000:
+        return {}
+    result = {"durationMs": duration}
+    for db_key, sample_key in (("db_begin_time_offset_ms", "sample_begin_time_offset_ms"),
+                               ("db_end_time_offset_ms", "sample_end_time_offset_ms")):
+        db, pos = millis(db_key), millis(sample_key)
+        if db is not None and pos is not None and 0 <= db <= duration and 0 <= pos <= sample_duration_ms:
+            result["sampleStartPositionMs"] = db - pos
+            return result
+    offset = millis("play_offset_ms")
+    if offset is not None and 0 <= offset <= duration:
+        result["sampleStartPositionMs"] = offset - sample_duration_ms
+    return result
+
+
+def parse_match(data: dict, sample_duration_ms: int = 8000):
     code = data.get("status", {}).get("code")
     if type(code) is not int:
         raise ValueError("Invalid recognition status")
@@ -307,7 +333,7 @@ def parse_match(data: dict):
         if not isinstance(score, (int, float)) or score < 80:
             continue
         if isinstance(title, str) and title.strip() and artist:
-            return {"title": title.strip()[:240], "artist": artist[:240], "acrId": str(item.get("acrid") or "")[:128]}
+            return {"title": title.strip()[:240], "artist": artist[:240], "acrId": str(item.get("acrid") or "")[:128], **_sense_timing(item, sample_duration_ms)}
     return None
 
 
@@ -374,7 +400,9 @@ async def identify(request: Request):
             }, files={"sample": ("sense.wav", sample, "audio/wav")})
             res.raise_for_status()
             payload = res.json()
-            track = parse_match(payload)
+            with wave.open(io.BytesIO(sample), "rb") as timing_wav:
+                sample_duration_ms = timing_wav.getnframes() * 1000 // timing_wav.getframerate()
+            track = parse_match(payload, sample_duration_ms)
             provider_code = payload["status"]["code"]
             outcome = "match" if track is not None else ("no_match" if provider_code == 1001 else "below_confidence")
             _logger.info("Orb Sense ACRCloud result: outcome=%s provider_code=%d elapsed_ms=%d",
