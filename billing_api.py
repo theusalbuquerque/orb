@@ -430,18 +430,27 @@ async def _verified_identity(authorization: str | None) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Sign in to Orb first")
     if not SUPABASE_KEY:
         raise HTTPException(status_code=503, detail="Billing Auth is not configured")
-    try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-            response = await client.get(
-                f"{SUPABASE_URL}/auth/v1/user",
-                headers={"Authorization": authorization, "apikey": SUPABASE_KEY},
-            )
-    except httpx.HTTPError as error:
-        raise HTTPException(status_code=503, detail="Billing Auth is unavailable") from error
+    response = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(7.0, connect=4.0)) as client:
+                response = await client.get(
+                    f"{SUPABASE_URL}/auth/v1/user",
+                    headers={"Authorization": authorization, "apikey": SUPABASE_KEY},
+                )
+            if response.status_code < 500:
+                break
+            logging.getLogger("uvicorn.error").warning("Billing Auth upstream HTTP=%s attempt=%s", response.status_code, attempt + 1)
+        except httpx.HTTPError as error:
+            logging.getLogger("uvicorn.error").warning("Billing Auth transport=%s attempt=%s", type(error).__name__, attempt + 1)
+        if attempt == 0:
+            await asyncio.sleep(0.35)
+    if response is None:
+        raise HTTPException(503, detail={"code": "BILLING_AUTH_UNAVAILABLE"})
     if response.status_code in (401, 403):
         raise HTTPException(status_code=401, detail="Orb session expired")
     if response.status_code != 200:
-        raise HTTPException(status_code=503, detail="Billing Auth is unavailable")
+        raise HTTPException(status_code=503, detail={"code": "BILLING_AUTH_UNAVAILABLE"})
     user = response.json()
     email = str(user.get("email") or "").strip().lower()
     if not user.get("id") or not email or not user.get("email_confirmed_at"):
@@ -1934,6 +1943,42 @@ _sandbox_lock = asyncio.Lock()
 def _asaas_sandbox_ready() -> bool:
     return ASAAS_API == ASAAS_SANDBOX_URL and bool(ASAAS_API_KEY and ASAAS_WEBHOOK_TOKEN)
 
+async def _asaas_account_probe():
+    logger = logging.getLogger("uvicorn.error")
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503, detail={"code": "ASAAS_SANDBOX_NOT_CONFIGURED"})
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
+            response = await client.get(ASAAS_SANDBOX_URL + "/myAccount/status/",
+                headers={"access_token": ASAAS_API_KEY, "User-Agent": "OrbMusic/1.9.0", "Accept": "application/json"})
+    except httpx.HTTPError as exc:
+        logger.warning("Asaas sandbox diagnostic transport=%s", type(exc).__name__)
+        raise HTTPException(503, detail={"code":"ASAAS_SANDBOX_NETWORK"}) from exc
+    logger.info("Asaas sandbox diagnostic upstream HTTP=%s", response.status_code)
+    if response.status_code != 200:
+        raise HTTPException(502, detail={"code":"ASAAS_SANDBOX_API_REJECTED", "providerStatus":response.status_code})
+    try:
+        general = response.json().get("general", "UNKNOWN")
+    except (ValueError, AttributeError):
+        general = "UNKNOWN"
+    if general not in ("APPROVED","PENDING","AWAITING_APPROVAL","REJECTED"):
+        general = "UNKNOWN"
+    logger.info("Asaas sandbox diagnostic accountStatus=%s", general)
+    return general
+
+@router.on_event("startup")
+async def _asaas_startup_probe():
+    if _asaas_sandbox_ready():
+        try:
+            await _asaas_account_probe()
+        except HTTPException:
+            pass
+
+@router.get("/sandbox/asaas/diagnostic")
+async def asaas_sandbox_diagnostic(authorization: str | None = Header(default=None)):
+    identity = await _sandbox_owner(authorization)
+    return {"sandbox":True, "userId":identity["id"], "accountStatus":await _asaas_account_probe()}
+
 @contextmanager
 def _sandbox_db():
     path = Path(DB_PATH + ".asaas-sandbox.sqlite3")
@@ -1969,7 +2014,10 @@ def _sandbox_response(row, user_id):
 
 @router.post("/sandbox/asaas/checkout")
 async def asaas_sandbox_checkout(body: SubscriptionCheckoutRequest, authorization: str | None = Header(default=None)):
+    logger = logging.getLogger("uvicorn.error")
+    logger.info("Asaas sandbox checkout requested plan=%s", body.plan)
     identity = await _sandbox_owner(authorization)
+    logger.info("Asaas sandbox checkout owner verified")
     uid = identity["id"]
     amount = _price(body.plan)
     import time
@@ -1979,6 +2027,7 @@ async def asaas_sandbox_checkout(body: SubscriptionCheckoutRequest, authorizatio
             pending = conn.execute("SELECT * FROM sandbox_checkout WHERE user_id=? AND status IN ('pending','creating') ORDER BY created_at DESC LIMIT 1", (uid,)).fetchone()
             if pending:
                 if pending["status"] == "creating" or pending["plan"] != body.plan:
+                    logger.info("Asaas sandbox checkout pending reservation")
                     raise HTTPException(409, detail={"code": "ASAAS_SANDBOX_PENDING"})
                 return _sandbox_response(pending, uid)
             ref = str(uuid.uuid4())
@@ -1997,8 +2046,10 @@ async def asaas_sandbox_checkout(body: SubscriptionCheckoutRequest, authorizatio
                 response = await client.post(ASAAS_SANDBOX_URL + "/checkouts", json=payload,
                     headers={"access_token": ASAAS_API_KEY, "User-Agent": "OrbMusic/1.9.0", "Accept": "application/json"})
         except httpx.HTTPError as exc:
+            logger.warning("Asaas sandbox checkout transport=%s", type(exc).__name__)
             # Ambiguous transport failure: retain the reservation, do not duplicate.
             raise HTTPException(503, detail={"code": "ASAAS_SANDBOX_NETWORK"}) from exc
+        logger.info("Asaas sandbox checkout upstream HTTP=%s", response.status_code)
         if response.status_code >= 400:
             if response.status_code < 500:
                 with _sandbox_db() as conn:
@@ -2065,7 +2116,12 @@ async def asaas_webhook(request: Request, asaas_access_token: str | None = Heade
         raise HTTPException(503, detail="Asaas sandbox not configured")
     if not asaas_access_token or not hmac.compare_digest(asaas_access_token, ASAAS_WEBHOOK_TOKEN):
         raise HTTPException(401, detail="Invalid Asaas webhook token")
-    return _sandbox_event(await request.json())
+    body = await request.json()
+    result = _sandbox_event(body)
+    event = str(body.get("event") or "")
+    if event.isascii() and event.replace("_","").isalpha() and len(event) <= 64:
+        logging.getLogger("uvicorn.error").info("Asaas sandbox webhook event=%s duplicate=%s", event, bool(result.get("duplicate")))
+    return result
 
 
 @router.get("/return/{provider}")
