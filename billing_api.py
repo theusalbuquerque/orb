@@ -12,6 +12,8 @@ from weakref import WeakValueDictionary
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
+from contextlib import contextmanager
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request
@@ -1499,7 +1501,10 @@ async def _checkout_for_identity(body: SubscriptionCheckoutRequest, identity: di
     if any(r["status"] == "active" and r["provider"] == "mercadopago" for r in _account_rows(identity)):
         raise HTTPException(status_code=409, detail="Cancel the active subscription before subscribing again")
     # Reuse pending checkouts to avoid duplicate subscriptions on retry.
-    pending = next((r for r in _account_rows(identity) if r["status"] == "pending" and r["plan"] == body.plan and r["provider"] == "mercadopago"), None)
+    pending_rows = [r for r in _account_rows(identity) if r["status"] == "pending" and r["provider"] == "mercadopago"]
+    pending = next((r for r in pending_rows if r["plan"] == body.plan), None)
+    if pending is None and pending_rows:
+        raise HTTPException(409, detail={"code": "BILLING_PENDING_OTHER_PLAN"})
     if pending:
         # A previous request may have timed out after the provider was created
         # but before durable linkage completed. Persist it again before exposing a URL.
@@ -1580,6 +1585,9 @@ async def providers():
         },
         "asaas": {
             "configured": bool(ASAAS_API_KEY),
+            "sandboxReady": _asaas_sandbox_ready(),
+            "productionEnabled": False,
+            "webhookConfigured": bool(ASAAS_WEBHOOK_TOKEN),
             "pixAutomatic": False,
             "note": (
                 "Pix Automático requires a separate Asaas "
@@ -1778,80 +1786,7 @@ async def create_mercado_pago_checkout(body: CheckoutRequest, checkout_ref: str 
 
 @router.post("/checkout/asaas")
 async def create_asaas_checkout(body: CheckoutRequest):
-    if not ASAAS_API_KEY:
-        raise HTTPException(status_code=503, detail="Asaas is not configured")
-
-    amount = _price(body.plan)
-    checkout_ref = str(uuid.uuid4())
-    payload: dict[str, Any] = {
-        "billingTypes": ["CREDIT_CARD"],
-        "chargeTypes": ["RECURRENT"],
-        "minutesToExpire": 60,
-        "externalReference": checkout_ref,
-        "callback": {
-            "successUrl": f"{PUBLIC_BASE_URL}/api/billing/return/asaas?result=success",
-            "cancelUrl": f"{PUBLIC_BASE_URL}/api/billing/return/asaas?result=cancel",
-            "expiredUrl": f"{PUBLIC_BASE_URL}/api/billing/return/asaas?result=expired",
-        },
-        "items": [
-            {
-                "name": "Orb Premium",
-                "description": "Assinatura Orb Premium",
-                "quantity": 1,
-                "value": amount,
-            }
-        ],
-        "customerData": {
-            "name": body.name or str(body.email).split("@", 1)[0],
-            "email": str(body.email),
-        },
-        "subscription": {
-            "cycle": "MONTHLY" if body.plan == "monthly" else "YEARLY",
-            "nextDueDate": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        },
-    }
-
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        response = await client.post(
-            f"{ASAAS_API}/checkouts",
-            headers={
-                "access_token": ASAAS_API_KEY,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            json=payload,
-        )
-
-    if response.status_code >= 400:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Asaas checkout failed: {response.text[:800]}",
-        )
-
-    data = response.json()
-    checkout_id = str(data.get("id") or "")
-    if not checkout_id:
-        raise HTTPException(status_code=502, detail="Asaas returned an invalid checkout")
-
-    checkout_url = f"https://asaas.com/checkoutSession/show?id={checkout_id}"
-    _save_checkout(
-        checkout_ref=checkout_ref,
-        customer_ref=body.customer_ref,
-        provider="asaas",
-        provider_subscription_id=None,
-        checkout_id=checkout_id,
-        email=str(body.email),
-        plan=body.plan,
-        amount=amount,
-        status="pending",
-        checkout_url=checkout_url,
-    )
-    return {
-        "checkoutRef": checkout_ref,
-        "provider": "asaas",
-        "checkoutUrl": checkout_url,
-        "status": "pending",
-    }
+    raise HTTPException(403, detail={"code": "ASAAS_PRODUCTION_NOT_ENABLED"})
 
 
 @router.get("/status")
@@ -1991,74 +1926,152 @@ async def mercado_pago_webhook(request: Request):
     return {"ok": True}
 
 
-@router.post("/webhooks/asaas")
-async def asaas_webhook(
-    request: Request,
-    asaas_access_token: str | None = Header(default=None, alias="asaas-access-token"),
-):
-    if not ASAAS_WEBHOOK_TOKEN:
-        raise HTTPException(status_code=503, detail="Asaas webhook token is not configured")
-    if not asaas_access_token or not hmac.compare_digest(asaas_access_token, ASAAS_WEBHOOK_TOKEN):
-        raise HTTPException(status_code=401, detail="Invalid Asaas webhook token")
+# Sandbox is deliberately isolated: no writes to billing_subscriptions,
+# no Supabase entitlement RPCs, no production checkout or payment records.
+ASAAS_SANDBOX_URL = "https://api-sandbox.asaas.com/v3"
+_sandbox_lock = asyncio.Lock()
 
-    body = await request.json()
+def _asaas_sandbox_ready() -> bool:
+    return ASAAS_API == ASAAS_SANDBOX_URL and bool(ASAAS_API_KEY and ASAAS_WEBHOOK_TOKEN)
+
+@contextmanager
+def _sandbox_db():
+    path = Path(DB_PATH + ".asaas-sandbox.sqlite3")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS sandbox_checkout (
+        ref TEXT PRIMARY KEY, user_id TEXT NOT NULL, plan TEXT NOT NULL,
+        amount REAL NOT NULL, checkout_id TEXT UNIQUE, subscription_id TEXT,
+        status TEXT NOT NULL, created_at REAL NOT NULL)""")
+    conn.execute("CREATE TABLE IF NOT EXISTS sandbox_events (id TEXT PRIMARY KEY)")
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+async def _sandbox_owner(authorization):
+    identity = await _verified_identity(authorization)
+    if not identity["developer"]:
+        raise HTTPException(403, detail={"code": "ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503, detail={"code": "ASAAS_SANDBOX_NOT_CONFIGURED"})
+    return identity
+
+def _sandbox_response(row, user_id):
+    link = None
+    if row["checkout_id"] and row["status"] == "pending":
+        link = "https://sandbox.asaas.com/checkoutSession/show?id=" + quote(row["checkout_id"], safe="")
+    return {"sandbox": True, "userId": user_id, "checkoutRef": row["ref"],
+            "status": row["status"], "plan": row["plan"], "amount": row["amount"],
+            "checkoutUrl": link}
+
+@router.post("/sandbox/asaas/checkout")
+async def asaas_sandbox_checkout(body: SubscriptionCheckoutRequest, authorization: str | None = Header(default=None)):
+    identity = await _sandbox_owner(authorization)
+    uid = identity["id"]
+    amount = _price(body.plan)
+    import time
+    async with _sandbox_lock:
+        with _sandbox_db() as conn:
+            conn.execute("UPDATE sandbox_checkout SET status='expired' WHERE user_id=? AND status IN ('pending','creating') AND created_at < ?", (uid,time.time()-3600))
+            pending = conn.execute("SELECT * FROM sandbox_checkout WHERE user_id=? AND status IN ('pending','creating') ORDER BY created_at DESC LIMIT 1", (uid,)).fetchone()
+            if pending:
+                if pending["status"] == "creating" or pending["plan"] != body.plan:
+                    raise HTTPException(409, detail={"code": "ASAAS_SANDBOX_PENDING"})
+                return _sandbox_response(pending, uid)
+            ref = str(uuid.uuid4())
+            conn.execute("INSERT INTO sandbox_checkout(ref,user_id,plan,amount,status,created_at) VALUES(?,?,?,?,?,?)", (ref,uid,body.plan,amount,"creating",time.time()))
+        payload = {
+            "billingTypes": ["CREDIT_CARD"], "chargeTypes": ["RECURRENT"],
+            "minutesToExpire": 60, "externalReference": ref,
+            "callback": {k: PUBLIC_BASE_URL + "/api/billing/return/asaas-sandbox?result=" + v for k,v in
+                         (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
+            "items": [{"name": "Orb Premium - SANDBOX", "description": "Test only - no real Premium", "quantity": 1, "value": amount}],
+            "subscription": {"cycle": "MONTHLY" if body.plan == "monthly" else "YEARLY",
+                             "nextDueDate": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                response = await client.post(ASAAS_SANDBOX_URL + "/checkouts", json=payload,
+                    headers={"access_token": ASAAS_API_KEY, "User-Agent": "OrbMusic/1.9.0", "Accept": "application/json"})
+        except httpx.HTTPError as exc:
+            # Ambiguous transport failure: retain the reservation, do not duplicate.
+            raise HTTPException(503, detail={"code": "ASAAS_SANDBOX_NETWORK"}) from exc
+        if response.status_code >= 400:
+            if response.status_code < 500:
+                with _sandbox_db() as conn:
+                    conn.execute("UPDATE sandbox_checkout SET status='failed' WHERE ref=? AND status='creating'", (ref,))
+            raise HTTPException(502, detail={"code": "ASAAS_SANDBOX_CHECKOUT_FAILED", "providerStatus": response.status_code})
+        checkout_id = str(response.json().get("id") or "")
+        if not checkout_id:
+            raise HTTPException(502, detail={"code": "ASAAS_SANDBOX_INVALID_CHECKOUT"})
+        with _sandbox_db() as conn:
+            conn.execute("UPDATE sandbox_checkout SET checkout_id=?,status=CASE WHEN status='creating' THEN 'pending' ELSE status END WHERE ref=?", (checkout_id,ref))
+            row = conn.execute("SELECT * FROM sandbox_checkout WHERE ref=?", (ref,)).fetchone()
+        return _sandbox_response(row,uid)
+
+@router.get("/sandbox/asaas/status")
+async def asaas_sandbox_status(checkout_ref: str = Query(..., min_length=36, max_length=36), authorization: str | None = Header(default=None)):
+    identity = await _sandbox_owner(authorization)
+    with _sandbox_db() as conn:
+        row = conn.execute("SELECT * FROM sandbox_checkout WHERE ref=? AND user_id=?", (checkout_ref,identity["id"])).fetchone()
+    if row is None:
+        raise HTTPException(404, detail={"code":"ASAAS_SANDBOX_NOT_FOUND"})
+    return _sandbox_response(row, identity["id"])
+
+def _sandbox_event(body: dict):
     event = str(body.get("event") or "")
-    event_id = str(body.get("id") or "")
-    if event_id and not _event_once("asaas", event_id):
-        return {"ok": True, "duplicate": True}
-
+    eid = str(body.get("id") or "")
+    if not eid:
+        raise HTTPException(400, detail="Missing event id")
     checkout = body.get("checkout") or {}
-    subscription = body.get("subscription") or {}
     payment = body.get("payment") or {}
+    subscription = body.get("subscription") or {}
+    cid = str(checkout.get("id") or payment.get("checkoutSession") or "")
+    sid = str(subscription.get("id") or payment.get("subscription") or "")
+    ref = str(checkout.get("externalReference") or subscription.get("externalReference") or payment.get("externalReference") or "")
+    with _sandbox_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM sandbox_events WHERE id=?", (eid,)).fetchone():
+            return {"ok": True, "sandbox": True, "duplicate": True}
+        row = conn.execute("""SELECT * FROM sandbox_checkout WHERE
+            (?<>'' AND checkout_id=?) OR (?<>'' AND subscription_id=?) OR (?<>'' AND ref=?)""",
+            (cid,cid,sid,sid,ref,ref)).fetchone()
+        if row is not None:
+            if cid and row["checkout_id"] and cid != row["checkout_id"]:
+                raise HTTPException(409, detail="Checkout mismatch")
+            if sid and row["subscription_id"] and sid != row["subscription_id"]:
+                raise HTTPException(409, detail="Subscription mismatch")
+            status = {
+                "CHECKOUT_PAID":"paid", "CHECKOUT_CANCELED":"canceled", "CHECKOUT_EXPIRED":"expired",
+                "PAYMENT_CONFIRMED":"paid", "PAYMENT_RECEIVED":"paid", "PAYMENT_OVERDUE":"past_due",
+                "PAYMENT_CREDIT_CARD_CAPTURE_REFUSED":"payment_refused", "PAYMENT_REPROVED_BY_RISK_ANALYSIS":"payment_refused",
+                "PAYMENT_REFUNDED":"refunded", "PAYMENT_PARTIALLY_REFUNDED":"partially_refunded",
+                "PAYMENT_REFUND_IN_PROGRESS":"refund_in_progress", "PAYMENT_CHARGEBACK_REQUESTED":"chargeback",
+                "PAYMENT_CHARGEBACK_DISPUTE":"chargeback", "SUBSCRIPTION_DELETED":"canceled",
+            }.get(event)
+            if event == "CHECKOUT_CREATED" and row["status"] == "creating":
+                status = "pending"
+            conn.execute("UPDATE sandbox_checkout SET checkout_id=COALESCE(checkout_id,?), subscription_id=COALESCE(subscription_id,?), status=COALESCE(?,status) WHERE ref=?",
+                         (cid or None,sid or None,status,row["ref"]))
+        conn.execute("INSERT INTO sandbox_events(id) VALUES(?)",(eid,))
+    return {"ok":True,"sandbox":True}
 
-    checkout_id = str(checkout.get("id") or "")
-    checkout_ref = str(
-        checkout.get("externalReference")
-        or subscription.get("externalReference")
-        or payment.get("externalReference")
-        or ""
-    )
-    subscription_id = str(
-        subscription.get("id")
-        or payment.get("subscription")
-        or ""
-    )
-
-    if event == "CHECKOUT_PAID" and checkout_id:
-        _update_by_checkout_id("asaas", checkout_id, status="active")
-    elif event in {"CHECKOUT_CANCELED", "CHECKOUT_EXPIRED"} and checkout_id:
-        _update_by_checkout_id("asaas", checkout_id, status="canceled")
-    elif event == "SUBSCRIPTION_CREATED":
-        if checkout_ref:
-            _update_by_checkout_ref(
-                checkout_ref,
-                provider_subscription_id=subscription_id or None,
-            )
-    elif event in {"PAYMENT_RECEIVED", "PAYMENT_CONFIRMED"}:
-        if subscription_id:
-            _update_by_provider_id("asaas", subscription_id, status="active")
-        elif checkout_ref:
-            _update_by_checkout_ref(checkout_ref, status="active")
-    elif event in {
-        "PAYMENT_OVERDUE",
-        "PAYMENT_REPROVED_BY_RISK_ANALYSIS",
-    }:
-        if subscription_id:
-            _update_by_provider_id("asaas", subscription_id, status="past_due")
-    elif event in {
-        "PAYMENT_REFUNDED",
-        "PAYMENT_CHARGEBACK_REQUESTED",
-        "PAYMENT_CHARGEBACK_DISPUTE",
-        "PAYMENT_DELETED",
-    }:
-        if subscription_id:
-            _update_by_provider_id("asaas", subscription_id, status="inactive")
-
-    return {"ok": True}
+@router.post("/webhooks/asaas")
+async def asaas_webhook(request: Request, asaas_access_token: str | None = Header(default=None, alias="asaas-access-token")):
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503, detail="Asaas sandbox not configured")
+    if not asaas_access_token or not hmac.compare_digest(asaas_access_token, ASAAS_WEBHOOK_TOKEN):
+        raise HTTPException(401, detail="Invalid Asaas webhook token")
+    return _sandbox_event(await request.json())
 
 
 @router.get("/return/{provider}")
 async def billing_return(provider: str, result: str | None = None):
+    if provider == "asaas-sandbox":
+        return {"sandbox": True, "message": "Retorne ao Orb e consulte o estado do teste. O redirecionamento nao confirma pagamento."}
     return {
         "ok": True,
         "provider": provider,
