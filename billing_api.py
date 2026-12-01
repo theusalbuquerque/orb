@@ -425,7 +425,52 @@ class SubscriptionConfirmRequest(BaseModel):
     checkout_ref: str = Field(min_length=32, max_length=64)
 
 
-async def _verified_identity(authorization: str | None) -> dict[str, Any]:
+# A bounded, in-memory cache of remote-confirmed identities; token digests only.
+# Local JWT validation is still mandatory before any cache reuse.
+_identity_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_IDENTITY_CACHE_TTL = 300.0
+_IDENTITY_CACHE_MAX = 512
+
+async def _verified_identity(authorization: str | None, *, allow_local: bool = False) -> dict[str, Any]:
+    if allow_local and authorization:
+        import time
+        from orb_sense_api import verified_session_claims, is_pilot_owner, _PROJECT_ISSUER
+        # Cache and verifier must be tied to the same configured project.
+        if SUPABASE_URL + "/auth/v1" == _PROJECT_ISSUER:
+            claims = None
+            try:
+                claims = await verified_session_claims(authorization)
+            except HTTPException as exc:
+                if exc.status_code != 503:
+                    raise
+                # Only unavailable keys permit remote verification, never
+                # a bad signature, expired token, unknown key or wrong issuer.
+            if claims is not None:
+                email = claims.get("email")
+                if isinstance(email, str):
+                    email = email.strip().lower()
+                    if is_pilot_owner(claims["sub"]) and hmac.compare_digest(
+                            hashlib.sha256(email.encode()).hexdigest(), DEVELOPER_EMAIL_HASH):
+                        return {"id": claims["sub"], "email": email, "developer": True}
+                digest = hashlib.sha256(authorization.encode()).hexdigest()
+                cached = _identity_cache.get(digest)
+                if cached and time.monotonic() < cached[0] and cached[1]["id"] == claims["sub"]:
+                    return dict(cached[1])
+    identity = await _remote_verified_identity(authorization)
+    if authorization:
+        import time
+        now = time.monotonic()
+        for key, (expires, _) in list(_identity_cache.items()):
+            if expires <= now:
+                _identity_cache.pop(key, None)
+        if len(_identity_cache) >= _IDENTITY_CACHE_MAX:
+            _identity_cache.pop(next(iter(_identity_cache)), None)
+        digest = hashlib.sha256(authorization.encode()).hexdigest()
+        _identity_cache[digest] = (now + _IDENTITY_CACHE_TTL, dict(identity))
+    return identity
+
+
+async def _remote_verified_identity(authorization: str | None) -> dict[str, Any]:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Sign in to Orb first")
     if not SUPABASE_KEY:
@@ -1206,7 +1251,7 @@ async def owner_active_premium_count(
 ) -> dict[str, Any]:
     """Fast, owner-only snapshot; refresh Mercado Pago without blocking the sheet."""
     global _owner_count_snapshot
-    identity = await _verified_identity(authorization)
+    identity = await _verified_identity(authorization, allow_local=True)
     if not identity["developer"]:
         raise HTTPException(status_code=403, detail="Owner access required")
     if not SUPABASE_KEY or not authorization:
@@ -1479,7 +1524,7 @@ _checkout_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 async def subscription(authorization: str | None = Header(default=None)):
     try:
         async with asyncio.timeout(STATUS_BUDGET_SECONDS):
-            identity = await _verified_identity(authorization)
+            identity = await _verified_identity(authorization, allow_local=True)
             return await subscription_for_identity(identity, authorization)
     except TimeoutError as exc:
         raise HTTPException(503, detail={"code": "BILLING_STATUS_TIMEOUT"}) from exc
@@ -1997,7 +2042,7 @@ def _sandbox_db():
         conn.close()
 
 async def _sandbox_owner(authorization):
-    identity = await _verified_identity(authorization)
+    identity = await _verified_identity(authorization, allow_local=True)
     if not identity["developer"]:
         raise HTTPException(403, detail={"code": "ASAAS_SANDBOX_OWNER_ONLY"})
     if not _asaas_sandbox_ready():

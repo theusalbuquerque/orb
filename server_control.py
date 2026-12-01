@@ -160,7 +160,7 @@ BOOTSTRAP_BUDGET_SECONDS = 18.0
 async def bootstrap(authorization: str | None = Header(default=None)):
     try:
         async with asyncio.timeout(BOOTSTRAP_BUDGET_SECONDS):
-            identity = await _verified_identity(authorization)
+            identity = await _verified_identity(authorization, allow_local=True)
             # Each RPC derives its account from this same verified JWT. Parallel
             # reads avoid stacking several 15-second timeouts before showing the sheet.
             results = await asyncio.gather(

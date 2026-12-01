@@ -52,6 +52,7 @@ _JWKS_TTL = 600.0  # hard limit from last successful HTTPS refresh
 _jwks = {}
 _jwks_until = 0.0
 _jwks_next_attempt = 0.0
+_jwks_last_attempt = -30.0
 _jwks_lock = asyncio.Lock()
 
 
@@ -59,13 +60,14 @@ def is_pilot_owner(account: str) -> bool:
     return hmac.compare_digest(hashlib.sha256(account.encode()).hexdigest(), _OWNER_SUB_HASH)
 
 
-async def _refresh_signing_keys():
+async def _refresh_signing_keys(*, unknown_kid: bool = False):
     """Refresh proactively; retain the last successful set only within its hard TTL."""
-    global _jwks, _jwks_until, _jwks_next_attempt
+    global _jwks, _jwks_until, _jwks_next_attempt, _jwks_last_attempt
     async with _jwks_lock:
         now = time.monotonic()
-        if now < _jwks_next_attempt:
+        if now < _jwks_next_attempt and (not unknown_kid or now - _jwks_last_attempt < 30.0):
             return
+        _jwks_last_attempt = now
         _jwks_next_attempt = now + 30.0
         try:
             async with asyncio.timeout(10.0):
@@ -89,9 +91,9 @@ async def _refresh_signing_keys():
             _jwks = fresh
             _jwks_until = time.monotonic() + _JWKS_TTL
             _jwks_next_attempt = time.monotonic() + 120.0
-            _logger.info("Orb Sense JWKS refreshed: keys=%d", len(fresh))
+            _logger.info("Orb shared JWKS refreshed: keys=%d", len(fresh))
         except (TimeoutError, httpx.HTTPError, jwt.PyJWTError, ValueError, TypeError, KeyError) as exc:
-            _logger.warning("Orb Sense JWKS refresh failed: type=%s cache_valid=%s",
+            _logger.warning("Orb shared JWKS refresh failed: type=%s cache_valid=%s",
                             type(exc).__name__, time.monotonic() < _jwks_until)
 
 
@@ -100,10 +102,10 @@ async def _signing_key(kid: str):
         key = _jwks.get(kid)
         if key is not None:
             return key
-        # Unknown kids never use a different or expired key.
-        if time.monotonic() < _jwks_next_attempt:
-            raise HTTPException(401, "Unknown signing key; refresh session")
-    await _refresh_signing_keys()
+        # Unknown kids can trigger a rate-limited rotation refresh.
+        await _refresh_signing_keys(unknown_kid=True)
+    else:
+        await _refresh_signing_keys()
     if time.monotonic() >= _jwks_until:
         raise HTTPException(503, "Recognition signing keys unavailable")
     key = _jwks.get(kid)
@@ -114,8 +116,8 @@ async def _signing_key(kid: str):
 
 async def _refresh_jwks_loop():
     while True:
-        if audio_enabled() and owner_only():
-            await _refresh_signing_keys()
+        # Billing and account reads also use this single trusted cache.
+        await _refresh_signing_keys()
         await asyncio.sleep(30.0)
 
 
@@ -140,32 +142,47 @@ async def stop_jwks_refresh():
         _jwks_task = None
 
 
-async def verify_pilot_identity(bearer: str) -> str:
+async def verified_session_claims(bearer: str) -> dict | None:
+    """Verify asymmetric Supabase access JWTs; legacy HS256 needs remote Auth.
+    Never accept an unverified identity or a key after the cache hard expiry.
+    """
+    if not isinstance(bearer, str) or not re.fullmatch(r"(?i:Bearer) [A-Za-z0-9._-]{20,8192}", bearer):
+        raise HTTPException(401, detail={"code": "BILLING_AUTH_INVALID_TOKEN"})
     token = bearer.split(" ", 1)[1]
     try:
         header = jwt.get_unverified_header(token)
         if header.get("alg") == "HS256":
-            # Legacy access tokens still require the official remote Auth check.
-            from billing_api import _verified_identity
-            identity = await _verified_identity(bearer)
-            account = str(uuid.UUID(identity["id"]))
-            if identity.get("developer") is not True or not is_pilot_owner(account):
-                raise HTTPException(403, "Recognition pilot is restricted")
-            return account
-        if header.get("alg") != "ES256" or not isinstance(header.get("kid"), str):
-            raise HTTPException(401, "Unsupported session signing key")
-        key = await _signing_key(header["kid"])
+            return None
+        kid = header.get("kid")
+        if header.get("alg") != "ES256" or not isinstance(kid, str) or not kid or len(kid) > 128:
+            raise HTTPException(401, detail={"code": "BILLING_AUTH_INVALID_TOKEN"})
+        key = await _signing_key(kid)
         claims = jwt.decode(token, key, algorithms=["ES256"], audience="authenticated", issuer=_PROJECT_ISSUER,
                             options={"require": ["exp", "iat", "iss", "aud", "sub", "role", "session_id", "is_anonymous"]})
         if claims["role"] != "authenticated" or claims["is_anonymous"] is not False:
-            raise HTTPException(403, "Authenticated account required")
-        account = str(uuid.UUID(claims["sub"]))
+            raise HTTPException(403, detail={"code": "BILLING_AUTH_ACCOUNT_REQUIRED"})
+        if type(claims["exp"]) is not int or type(claims["iat"]) is not int or claims["exp"] <= claims["iat"]:
+            raise ValueError("Invalid token timestamps")
+        claims["sub"] = str(uuid.UUID(claims["sub"]))
         uuid.UUID(claims["session_id"])
-        if not is_pilot_owner(account):
+        return claims
+    except (jwt.InvalidTokenError, ValueError, TypeError, KeyError, AttributeError):
+        raise HTTPException(401, detail={"code": "BILLING_AUTH_INVALID_TOKEN"}) from None
+
+
+async def verify_pilot_identity(bearer: str) -> str:
+    claims = await verified_session_claims(bearer)
+    if claims is None:
+        from billing_api import _verified_identity
+        identity = await _verified_identity(bearer)
+        account = str(uuid.UUID(identity["id"]))
+        if identity.get("developer") is not True:
             raise HTTPException(403, "Recognition pilot is restricted")
-        return account
-    except jwt.InvalidTokenError:
-        raise HTTPException(401, "Invalid or expired session") from None
+    else:
+        account = claims["sub"]
+    if not is_pilot_owner(account):
+        raise HTTPException(403, "Recognition pilot is restricted")
+    return account
 
 
 async def premium_account(request: Request) -> str:
