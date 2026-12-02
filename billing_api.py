@@ -2331,6 +2331,25 @@ _ASAAS_REVERSAL_EVENTS={"PAYMENT_REFUNDED","PAYMENT_PARTIALLY_REFUNDED","PAYMENT
 _ASAAS_REVERSAL_STATES={"REFUNDED","PARTIALLY_REFUNDED","REFUND_REQUESTED","REFUND_IN_PROGRESS",
     "CHARGEBACK_REQUESTED","CHARGEBACK_DISPUTE","AWAITING_CHARGEBACK_REVERSAL","DELETED","REPROVED_BY_RISK_ANALYSIS"}
 
+async def _reconcile_reprice_reversal(event_id,payment,status):
+    from decimal import Decimal
+    checkout=_asaas_provider_id(payment.get("checkoutSession"))
+    customer=_asaas_provider_id(payment.get("customer"))
+    payment_id=_asaas_provider_id(payment.get("id"))
+    if (not checkout or not customer or not payment_id or payment.get("subscription")
+        or payment.get("installment") or payment.get("billingType")!="CREDIT_CARD"
+        or status not in _ASAAS_REVERSAL_STATES):
+        raise HTTPException(409,detail={"code":"PRORATION_REVERSAL_REVIEW"})
+    try:
+        amount=Decimal(str(payment["value"]))*100
+        if not amount.is_finite() or amount<=0 or amount!=amount.to_integral_value():
+            raise ValueError("Invalid amount")
+    except (ValueError,KeyError,TypeError,ArithmeticError):
+        raise HTTPException(409,detail={"code":"PRORATION_REVERSAL_REVIEW"}) from None
+    return await _billing_rpc("orb_reprice_reverse_proration",{"p_event_id":event_id,
+        "p_payment":payment_id,"p_checkout":checkout,"p_customer":customer,
+        "p_amount":int(amount),"p_status":status})
+
 async def _reconcile_asaas_lifecycle(event_id):
     event=await _billing_rpc("orb_premium_v2_lifecycle_event",{"p_event_id":event_id})
     if not isinstance(event,dict):
@@ -2356,9 +2375,11 @@ async def _reconcile_asaas_lifecycle(event_id):
             raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_LINKED"})
         obj=await _asaas_verified_object("payments",oid)
         sid=_asaas_provider_id(obj.get("subscription"))
+        status="DELETED" if obj.get("deleted") is True else obj.get("status")
+        if not sid and event.get("subscriptionId") is None and kind in _ASAAS_REVERSAL_EVENTS:
+            return await _reconcile_reprice_reversal(event_id,obj,status)
         if not sid or event.get("subscriptionId") not in (None,sid):
             raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_LINK_REVIEW"})
-        status="DELETED" if obj.get("deleted") is True else obj.get("status")
         allowed={"OVERDUE","CONFIRMED","RECEIVED"} if kind=="PAYMENT_OVERDUE" else _ASAAS_REVERSAL_STATES
         if not isinstance(status,str) or status not in allowed:
             raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_STATE_REVIEW"})

@@ -60,6 +60,12 @@ async def advance(actor,operation,rpc,provider,now,*,enabled=False):
     sub,payments=await provider.read(contract)
     receipt=await provider.payment(identifier(row["receipt"],"pay_"))
     customer=validate_receipt(row,receipt,sub)
+    renewal=datetime.fromisoformat(row["renewal"].replace("Z","+00:00")).astimezone(timezone(timedelta(hours=-3))).date()
+    require(now<renewal,"RENEWAL_PERIOD_CHANGED")
+    # Check the whole contract before asking the customer to pay any difference.
+    if row["state"]=="prepared":
+        plan=prepare_reprice(sub,scrub(payments),contract=contract,customer=customer,current=row["current"],target=row["target"],renewal=renewal,now=now)
+        require(any(p.get("id")==row["receipt"] and p.get("status") in ("CONFIRMED","RECEIVED") and cents(p)==row["paidCents"] for p in payments),"PAID_RECEIPT_ABSENT")
     if row["chargeCents"]>0 and row["prorationState"]!="verified":
         require(row["state"]=="prepared","PRORATION_STATE_CHANGED")
         args={"p_actor":actor,"p_id":operation}
@@ -75,10 +81,7 @@ async def advance(actor,operation,rpc,provider,now,*,enabled=False):
         return {"state":"review","reason":"PRORATION_CHECKOUT_UNRESOLVED"}
     if row["chargeCents"]>0:
         validate_proration(row,await provider.payment(identifier(row["prorationPayment"],"pay_")),customer)
-    renewal=datetime.fromisoformat(row["renewal"].replace("Z","+00:00")).astimezone(timezone(timedelta(hours=-3))).date()
-    require(now<renewal,"RENEWAL_PERIOD_CHANGED")
     if row["state"]=="prepared":
-        plan=prepare_reprice(sub,scrub(payments),contract=contract,customer=customer,current=row["current"],target=row["target"],renewal=renewal,now=now)
         snap=encode(plan)
         claimed=await call("claim",p_revision=row["revision"],p_snapshot=snap)
         if claimed.get("won") is not True: return {"state":"review","reason":"CLAIM_LOST"}
