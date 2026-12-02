@@ -49,7 +49,7 @@ class ProductionReadiness(unittest.TestCase):
     def test_webhook_read_only_configuration(self):
         import asyncio
         mock=AsyncMock();mock.__aenter__.return_value=mock
-        mock.get.return_value=httpx.Response(200,json={"data":[{"url":b.PUBLIC_BASE_URL.rstrip("/")+"/api/billing/webhooks/asaas-production","enabled":True,"interrupted":False,"authToken":self.env["ASAAS_PRODUCTION_WEBHOOK_TOKEN"],"events":["PAYMENT_CONFIRMED"]}]})
+        mock.get.return_value=httpx.Response(200,json={"data":[{"url":b.PUBLIC_BASE_URL.rstrip("/")+"/api/billing/webhooks/asaas-production","enabled":True,"interrupted":False,"authToken":self.env["ASAAS_PRODUCTION_WEBHOOK_TOKEN"],"events":["PAYMENT_CONFIRMED"]}],"hasMore":False})
         with patch.dict(os.environ,self.env),patch.object(b.httpx,"AsyncClient",return_value=mock):
             result=asyncio.run(b._asaas_production_webhook_configuration())
             self.assertTrue(result["enabled"])
