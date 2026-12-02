@@ -1899,6 +1899,75 @@ async def premium_reprice_preflight(quote_id:uuid.UUID,authorization:str|None=He
         "nextRenewalDate":renewal.isoformat(),"updatePendingPayments":plan["payload"]["updatePendingPayments"],
         "providerPreflightPassed":True,"executionEnabled":False,"entitlementGranted":False}
 
+def _reprice_execution_enabled():
+    # Explicit launch gate; live tokenization and end-to-end financial
+    # certification are required before changing this constant.
+    return False
+
+class _ProductionRepriceProvider:
+    async def read(self,contract):
+        return await _asaas_verified_object("subscriptions",contract),await _reprice_provider_payments(contract)
+    async def payment(self,payment):
+        return await _asaas_verified_object("payments",payment)
+    async def _write(self,method,path,payload):
+        if not _reprice_execution_enabled() or not _asaas_sales_enabled():
+            raise HTTPException(503,detail={"code":"REPRICE_EXECUTION_DISABLED"})
+        creds=_asaas_production_credentials()
+        if not creds: raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT,follow_redirects=False) as client:
+            r=await client.request(method,ASAAS_PRODUCTION_URL+path,json=payload,
+                headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+            r.raise_for_status()
+            return r.json()
+    async def create_proration(self,operation,customer,amount):
+        payload={"billingTypes":["CREDIT_CARD"],"chargeTypes":["DETACHED"],
+            "customer":customer,"minutesToExpire":60,"externalReference":operation,
+            "callback":{k:PUBLIC_BASE_URL+"/api/billing/return/asaas-production?result="+v for k,v in
+                (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
+            "items":[_asaas_checkout_item("Orb Premium - Upgrade","Diferenca proporcional do periodo atual",amount)]}
+        value=await self._write("POST","/checkouts",payload)
+        return _asaas_provider_id(value.get("id"))
+    async def update(self,contract,payload):
+        if not _asaas_provider_id(contract) or set(payload)!={"value","updatePendingPayments"}:
+            raise ValueError("Invalid price update")
+        await self._write("PUT","/subscriptions/"+contract,payload)
+
+def _require_reprice_execution():
+    if not _reprice_execution_enabled() or not _asaas_sales_enabled():
+        raise HTTPException(503,detail={"code":"REPRICE_EXECUTION_DISABLED"})
+
+@router.post("/premium/plan-change/reprice/{quote_id}/accept")
+async def premium_accept_reprice(quote_id:uuid.UUID,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    _require_reprice_execution()
+    if identity.get("developer"): raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    actor=str(uuid.UUID(identity["id"]))
+    result=await _billing_rpc("orb_reprice_accept",{"p_actor":actor,"p_quote":str(quote_id)})
+    try:
+        operation=str(uuid.UUID(result["id"]))
+        if result.get("executionEnabled") is not False: raise ValueError("Invalid acceptance")
+    except (KeyError,ValueError,TypeError,AttributeError):
+        raise HTTPException(503,detail={"code":"REPRICE_ACCEPT_REVIEW"}) from None
+    return {"userId":actor,"operationId":operation,"state":result["state"],"chargeNowCents":result["chargeCents"]}
+
+@router.post("/premium/plan-change/operation/{operation_id}/advance")
+async def premium_advance_reprice(operation_id:uuid.UUID,authorization:str|None=Header(default=None)):
+    from premium_reprice_flow import advance
+    from datetime import timedelta
+    identity=await _verified_identity(authorization)
+    _require_reprice_execution()
+    if identity.get("developer"): raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    actor=str(uuid.UUID(identity["id"]))
+    try:
+        async with _checkout_locks.setdefault(actor,asyncio.Lock()):
+            result=await advance(actor,str(operation_id),_billing_rpc,_ProductionRepriceProvider(),
+                datetime.now(timezone(timedelta(hours=-3))).date(),enabled=True)
+    except (httpx.HTTPError,ValueError,KeyError,TypeError,AttributeError,ArithmeticError):
+        raise HTTPException(409,detail={"code":"REPRICE_OPERATION_REVIEW_REQUIRED"}) from None
+    if result.get("checkoutId"):
+        result["checkoutUrl"]="https://asaas.com/checkoutSession/show?id="+quote(result.pop("checkoutId"),safe="")
+    return {"userId":actor,"operationId":str(operation_id),**result}
+
 async def _plan_switch_journal(actor, quote_id, action):
     value=await _billing_rpc("orb_switch_journal_draft",{
         "p_actor":actor,"p_quote":str(quote_id),"p_action":action})
