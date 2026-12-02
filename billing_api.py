@@ -2488,9 +2488,15 @@ async def _asaas_reconciliation_batch():
                 result=await _reconcile_asaas_lifecycle(event["eventId"])
             if isinstance(result,dict) and not result.get("pending"):
                 processed+=1
+        except asyncio.CancelledError:
+            raise
         except HTTPException as exc:
             # Durable retry lease remains in the database. Never log provider secrets.
             _billing_logger.warning("Asaas reconciliation pending HTTP=%s",exc.status_code)
+        except Exception as exc:
+            # One malformed/unexpected event cannot starve the remaining claimed
+            # events. Its durable lease still governs retries; do not acknowledge it.
+            _billing_logger.warning("Asaas reconciliation event deferred type=%s",type(exc).__name__)
     return {"claimed":len(batch),"processed":processed}
 
 _asaas_worker_task=None
@@ -2710,8 +2716,13 @@ async def _create_production_checkout(identity,authorization,plan):
         except (httpx.HTTPError,ValueError,TypeError,AttributeError):
             # Reservation intentionally survives transport/response ambiguity.
             raise HTTPException(503,detail={"code":"ASAAS_CHECKOUT_REVIEW_REQUIRED"}) from None
-        bound=await _billing_rpc("orb_premium_v2_bind_checkout",{"p_actor":actor,"p_intent":intent_id,
-            "p_environment":"production","p_checkout_id":checkout_id})
+        try:
+            bound=await _billing_rpc("orb_premium_v2_bind_checkout",{"p_actor":actor,"p_intent":intent_id,
+                "p_environment":"production","p_checkout_id":checkout_id})
+        except HTTPException:
+            # Do not expose the URL or repeat the provider creation after an
+            # ambiguous bind. The existing reservation remains authoritative.
+            raise HTTPException(503,detail={"code":"ASAAS_CHECKOUT_LINK_FAILED"}) from None
         if not isinstance(bound,dict) or bound.get("id")!=intent_id or bound.get("checkoutId")!=checkout_id or bound.get("state")!="created":
             raise HTTPException(503,detail={"code":"ASAAS_CHECKOUT_LINK_FAILED"})
         return await _checkout_response_after_delivery(actor,intent_id,checkout_id,plan)
@@ -2919,6 +2930,14 @@ async def _asaas_remove_recurrence(provider_id):
         if r.status_code!=404:
             r.raise_for_status()
     except httpx.HTTPError:
+        # A lost response may follow a successful deletion. Read once, never
+        # replay DELETE automatically. Preserve paid access unless definitively gone.
+        try:
+            obj=await _asaas_verified_object("subscriptions",provider_id,allow_missing=True)
+        except HTTPException:
+            raise HTTPException(503,detail={"code":"ASAAS_CANCELLATION_REVIEW_REQUIRED"}) from None
+        if obj is None or obj.get("deleted") is True:
+            return
         raise HTTPException(503,detail={"code":"ASAAS_CANCELLATION_REVIEW_REQUIRED"}) from None
     # Confirm definitive deletion; INACTIVE is only a temporary suspension.
     obj=await _asaas_verified_object("subscriptions",provider_id,allow_missing=True)
