@@ -3404,6 +3404,54 @@ async def sandbox_retirement_checkout(slot:str,authorization:str|None=Header(def
         raise HTTPException(409,detail={"code":"FIXTURE_CHECKOUT_REVIEW_REQUIRED"})
     return {"sandbox":True,"slot":slot,"checkoutUrl":"https://sandbox.asaas.com/checkoutSession/show?id="+quote(cid,safe=""),"executionEnabled":False,"entitlementGranted":False}
 
+async def _retirement_fixture_status(uid,slot):
+    row=await _billing_rpc("orb_retirement_checkout",{"p_owner":uid,"p_slot":slot,"p_action":"read"})
+    if not row or not row.get("checkout"):
+        return {"slot":slot,"evidence":"missing_checkout"}
+    cid=_asaas_provider_id(row["checkout"])
+    ref="orb-retirement-fixture-"+str(uuid.UUID(row["ref"]))
+    if not cid: raise ValueError("invalid checkout")
+    headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"}
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        payments=await _sandbox_list_records(client,"payments",{"checkoutSession":cid})
+        if not payments:
+            candidates=await _sandbox_list_records(client,"payments",{"externalReference":ref})
+            payments=[p for p in candidates if p.get("checkoutSession")==cid]
+        if not payments:
+            return {"slot":slot,"evidence":"awaiting_provider_records"}
+        if any(p.get("checkoutSession")!=cid for p in payments):
+            raise ValueError("checkout mismatch")
+        ids={_asaas_provider_id(p.get("subscription")) for p in payments}
+        if len(ids)!=1 or None in ids: raise ValueError("subscription mismatch")
+        sid=ids.pop()
+        r=await client.get(ASAAS_SANDBOX_URL+"/subscriptions/"+sid,headers=headers)
+        r.raise_for_status()
+        sub=r.json()
+        if sub.get("id")!=sid or sub.get("externalReference")!=ref:
+            return {"slot":slot,"evidence":"fixture_reference_mismatch"}
+        due=min(p["dueDate"] for p in payments)
+        all_payments=await _sandbox_list_records(client,"subscriptions/"+sid+"/payments",{})
+        plan="duo" if slot=="old" else "family"
+        assessment=_sandbox_renewal_assessment({"checkout_id":cid,"first_due":due,"plan":plan,"amount_cents":_sandbox_tier(plan)["cents"]},payments,sub,all_payments)
+        return {"slot":slot,"evidence":assessment["evidence"],"firstDueDate":due,
+            "pendingWithoutCaptureObserved":assessment.get("pendingWithoutCaptureObserved",False),
+            "authorizationVerified":False}
+
+@router.get("/sandbox/asaas/retirement/status")
+async def sandbox_retirement_status(authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if identity.get("developer") is not True:
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    try:
+        fixtures=[await _retirement_fixture_status(uid,slot) for slot in ("old","new")]
+    except (httpx.HTTPError,ValueError,TypeError,KeyError,AttributeError):
+        raise HTTPException(503,detail={"code":"FIXTURE_STATUS_REVIEW_REQUIRED"}) from None
+    logging.getLogger("uvicorn.error").info("Asaas retirement fixture assessment=%s",fixtures)
+    return {"sandbox":True,"executionEnabled":False,"fixtures":fixtures,"authorizationVerified":False}
+
 @router.get("/sandbox/asaas/retirement/readiness")
 async def sandbox_retirement_readiness(authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
