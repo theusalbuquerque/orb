@@ -1871,7 +1871,9 @@ def _asaas_event_identifiers(body):
         v=body.get(k)
         return v if isinstance(v,dict) else {}
     checkout,payment,subscription=obj("checkout"),obj("payment"),obj("subscription")
-    event_id=ident(body.get("id"))
+    import re
+    raw_event_id=body.get("id")
+    event_id=raw_event_id if isinstance(raw_event_id,str) and re.fullmatch(r"[A-Za-z0-9_.&-]{1,200}",raw_event_id) else None
     event_type=ident(body.get("event"),80)
     if not event_id or not event_type:
         raise HTTPException(400,detail={"code":"INVALID_ASAAS_EVENT"})
@@ -1928,7 +1930,7 @@ def _asaas_provider_id(value):
     import re
     return value if isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",value) else None
 
-async def _asaas_verified_object(resource, object_id):
+async def _asaas_verified_object(resource, object_id, *, allow_missing=False):
     if resource not in ("payments","subscriptions") or not _asaas_provider_id(object_id):
         raise HTTPException(409,detail={"code":"ASAAS_INVALID_PROVIDER_ID"})
     creds=_asaas_production_credentials()
@@ -1938,6 +1940,8 @@ async def _asaas_verified_object(resource, object_id):
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
             r=await client.get(ASAAS_PRODUCTION_URL+"/"+resource+"/"+object_id,
                 headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+        if r.status_code==404 and allow_missing:
+            return None
         r.raise_for_status()
         obj=r.json()
         if not isinstance(obj,dict) or obj.get("id")!=object_id:
@@ -2011,7 +2015,7 @@ async def _reconcile_verified_asaas_payment(event_id):
 
 class AsaasReconcileRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
-    eventId: str=Field(min_length=1,max_length=200,pattern=r"^[A-Za-z0-9_.-]+$")
+    eventId: str=Field(min_length=1,max_length=200,pattern=r"^[A-Za-z0-9_.&-]+$")
 
 @router.post("/premium/asaas/reconcile-payment")
 async def asaas_reconcile_payment(body: AsaasReconcileRequest,authorization: str|None=Header(default=None)):
@@ -2019,6 +2023,99 @@ async def asaas_reconcile_payment(body: AsaasReconcileRequest,authorization: str
     if not identity["developer"]:
         raise HTTPException(403,detail={"code":"ASAAS_RECONCILIATION_OWNER_ONLY"})
     return await _reconcile_verified_asaas_payment(body.eventId)
+
+_ASAAS_SETTLEMENT_EVENTS={"PAYMENT_CONFIRMED","PAYMENT_RECEIVED"}
+_ASAAS_SUBSCRIPTION_STOP_EVENTS={"SUBSCRIPTION_DELETED","SUBSCRIPTION_INACTIVATED"}
+_ASAAS_REVERSAL_EVENTS={"PAYMENT_REFUNDED","PAYMENT_PARTIALLY_REFUNDED","PAYMENT_REFUND_IN_PROGRESS",
+    "PAYMENT_CHARGEBACK_REQUESTED","PAYMENT_CHARGEBACK_DISPUTE","PAYMENT_DELETED","PAYMENT_REPROVED_BY_RISK_ANALYSIS"}
+_ASAAS_REVERSAL_STATES={"REFUNDED","PARTIALLY_REFUNDED","REFUND_REQUESTED","REFUND_IN_PROGRESS",
+    "CHARGEBACK_REQUESTED","CHARGEBACK_DISPUTE","AWAITING_CHARGEBACK_REVERSAL","DELETED","REPROVED_BY_RISK_ANALYSIS"}
+
+async def _reconcile_asaas_lifecycle(event_id):
+    event=await _billing_rpc("orb_premium_v2_lifecycle_event",{"p_event_id":event_id})
+    if not isinstance(event,dict):
+        raise HTTPException(404,detail={"code":"ASAAS_EVENT_NOT_FOUND"})
+    if event.get("processed") is True:
+        return {"duplicate":True}
+    kind=event.get("eventType")
+    if kind in _ASAAS_SUBSCRIPTION_STOP_EVENTS:
+        sid=_asaas_provider_id(event.get("subscriptionId"))
+        if not sid:
+            raise HTTPException(409,detail={"code":"ASAAS_SUBSCRIPTION_NOT_LINKED"})
+        obj=await _asaas_verified_object("subscriptions",sid,allow_missing=kind=="SUBSCRIPTION_DELETED")
+        if obj is None or obj.get("deleted") is True:
+            status="DELETED"
+        elif obj.get("status")=="INACTIVE":
+            status="INACTIVE"
+        else:
+            raise HTTPException(409,detail={"code":"ASAAS_SUBSCRIPTION_STATE_REVIEW"})
+        oid=sid
+    elif kind in _ASAAS_REVERSAL_EVENTS or kind=="PAYMENT_OVERDUE":
+        oid=_asaas_provider_id(event.get("paymentId"))
+        if not oid:
+            raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_LINKED"})
+        obj=await _asaas_verified_object("payments",oid)
+        sid=_asaas_provider_id(obj.get("subscription"))
+        if not sid or event.get("subscriptionId") not in (None,sid):
+            raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_LINK_REVIEW"})
+        status="DELETED" if obj.get("deleted") is True else obj.get("status")
+        allowed={"OVERDUE","CONFIRMED","RECEIVED"} if kind=="PAYMENT_OVERDUE" else _ASAAS_REVERSAL_STATES
+        if not isinstance(status,str) or status not in allowed:
+            raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_STATE_REVIEW"})
+    else:
+        raise HTTPException(409,detail={"code":"ASAAS_UNSUPPORTED_LIFECYCLE"})
+    return await _billing_rpc("orb_premium_v2_apply_lifecycle",{"p_event_id":event_id,
+        "p_object_id":oid,"p_subscription_id":sid,"p_provider_status":status})
+
+async def _asaas_reconciliation_batch():
+    batch=await _billing_rpc("orb_premium_v2_claim_reconciliation",{"p_limit":2})
+    if not isinstance(batch,list) or len(batch)>2:
+        raise HTTPException(503,detail={"code":"ASAAS_INVALID_RECONCILIATION_BATCH"})
+    processed=0
+    for event in batch:
+        if not isinstance(event,dict) or not isinstance(event.get("eventId"),str):
+            continue
+        try:
+            if event.get("eventType") in _ASAAS_SETTLEMENT_EVENTS:
+                result=await _reconcile_verified_asaas_payment(event["eventId"])
+            else:
+                result=await _reconcile_asaas_lifecycle(event["eventId"])
+            if isinstance(result,dict) and not result.get("pending"):
+                processed+=1
+        except HTTPException as exc:
+            # Durable retry lease remains in the database. Never log provider secrets.
+            _billing_logger.warning("Asaas reconciliation pending HTTP=%s",exc.status_code)
+    return {"claimed":len(batch),"processed":processed}
+
+_asaas_worker_task=None
+async def _asaas_reconciliation_loop():
+    # The worker never calls apply_paid_period or creates a charge.
+    while True:
+        try:
+            await _asaas_reconciliation_batch()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _billing_logger.warning("Asaas reconciliation loop error=%s",type(exc).__name__)
+        await asyncio.sleep(20)
+
+@router.on_event("startup")
+async def _start_asaas_reconciliation():
+    global _asaas_worker_task
+    if _asaas_production_credentials() and (_asaas_worker_task is None or _asaas_worker_task.done()):
+        _asaas_worker_task=asyncio.create_task(_asaas_reconciliation_loop())
+        _billing_logger.info("Asaas receipt/lifecycle reconciliation worker started; automatic activation disabled")
+
+@router.on_event("shutdown")
+async def _stop_asaas_reconciliation():
+    global _asaas_worker_task
+    if _asaas_worker_task is not None:
+        _asaas_worker_task.cancel()
+        try:
+            await _asaas_worker_task
+        except asyncio.CancelledError:
+            pass
+        _asaas_worker_task=None
 
 @router.get("/premium/payment-options")
 async def premium_payment_options():
