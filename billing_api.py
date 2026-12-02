@@ -2182,6 +2182,34 @@ def _verified_receipt_fields(payment, subscription, intent):
             "p_payment_id":pid,"p_amount_cents":amount,"p_paid_at":fmt(paid),
             "p_period_start":fmt(due),"p_period_end":fmt(end)}
 
+async def _reconcile_reprice_proration_event(event_id,payment):
+    from datetime import date
+    from decimal import Decimal
+    checkout=_asaas_provider_id(payment.get("checkoutSession"))
+    if not checkout or payment.get("subscription") or payment.get("installment"):
+        raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_RECURRING"})
+    ctx=await _billing_rpc("orb_reprice_proration_context",{"p_checkout":checkout})
+    if not isinstance(ctx,dict):
+        raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_RECURRING"})
+    try:
+        amount=ctx["amountCents"]
+        if (type(amount) is not int or amount<=0 or Decimal(str(payment["value"]))*100!=amount
+            or ctx["checkoutId"]!=checkout or not _asaas_provider_id(payment.get("id"))
+            or not _asaas_provider_id(payment.get("customer")) or ctx["customer"]!=payment["customer"]
+            or payment.get("deleted") is True or payment.get("billingType")!="CREDIT_CARD"
+            or payment.get("status") not in ("CONFIRMED","RECEIVED")):
+            raise ValueError("Invalid detached payment")
+        date.fromisoformat(payment.get("paymentDate") or payment.get("confirmedDate"))
+        operation=str(uuid.UUID(ctx["id"]))
+    except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):
+        raise HTTPException(409,detail={"code":"PRORATION_PAYMENT_REVIEW_REQUIRED"}) from None
+    result=await _billing_rpc("orb_reprice_record_proration_event",{"p_event_id":event_id,
+        "p_id":operation,"p_checkout":checkout,"p_payment":payment["id"],
+        "p_customer":payment["customer"],"p_amount":amount})
+    if not isinstance(result,dict) or result.get("entitlementGranted") is not False:
+        raise HTTPException(503,detail={"code":"PRORATION_RECONCILIATION_INVALID"})
+    return result
+
 async def _reconcile_verified_asaas_payment(event_id):
     event=await _billing_rpc("orb_premium_v2_payment_event",{"p_event_id":event_id})
     if not isinstance(event,dict):
@@ -2191,7 +2219,7 @@ async def _reconcile_verified_asaas_payment(event_id):
     payment=await _asaas_verified_object("payments",event.get("paymentId"))
     sid=_asaas_provider_id(payment.get("subscription"))
     if not sid:
-        raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_RECURRING"})
+        return await _reconcile_reprice_proration_event(event_id,payment)
     intent=await _billing_rpc("orb_premium_v2_match_payment",{"p_environment":"production",
         "p_checkout_id":_asaas_provider_id(payment.get("checkoutSession")),"p_subscription_id":sid})
     if not isinstance(intent,dict):
