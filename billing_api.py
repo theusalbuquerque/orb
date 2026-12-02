@@ -1586,6 +1586,112 @@ async def premium_group_snapshot(authorization: str | None = Header(default=None
     identity = await _verified_identity(authorization, allow_local=True)
     return await _group_snapshot_for_actor(identity["id"])
 
+# Use integer cents and microseconds; never floating point for money.
+# All dates and paid credit are server-verified, not supplied by the app.
+def _quote_plan_change(current: str, target: str, paid_cents: int,
+                       period_start: datetime, period_end: datetime, at: datetime):
+    from decimal import Decimal, ROUND_HALF_UP
+    if current not in SANDBOX_TIERS or target not in SANDBOX_TIERS or current == target:
+        raise ValueError("INVALID_PLAN_CHANGE")
+    if type(paid_cents) is not int or paid_cents <= 0:
+        raise ValueError("PAID_PERIOD_REQUIRED")
+    if any(t.tzinfo is None or t.utcoffset() is None for t in (period_start, period_end, at)):
+        raise ValueError("INVALID_PERIOD")
+    if not period_start <= at < period_end:
+        raise ValueError("INVALID_PERIOD")
+    # Legacy annual contracts require their own verified credit policy.
+    if not 27 <= (period_end - period_start).total_seconds() / 86400 <= 32:
+        raise ValueError("MONTHLY_PAID_PERIOD_REQUIRED")
+    before, after = SANDBOX_TIERS[current], SANDBOX_TIERS[target]
+    def micros(delta):
+        return (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
+    remaining = Decimal(micros(period_end-at)) / Decimal(micros(period_end-period_start))
+    downgrade = after["seats"] < before["seats"]
+    due = 0
+    if target == "family" and not downgrade:
+        due = int((Decimal(max(0,after["cents"]-paid_cents))*remaining)
+                  .quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+    return {
+        "fromTier":current,"toTier":target,"currency":"BRL",
+        "chargeNowCents":due,"nextRenewalCents":after["cents"],
+        "nextRenewalAt":period_end.astimezone(timezone.utc).isoformat(),
+        "effective": "next_renewal" if downgrade else ("after_payment" if due else "after_authorization"),
+        "nextProvider":"asaas",
+        "paidCreditCents":paid_cents,
+        "requiresVerifiedAuthorization":True
+    }
+
+# Kept fail-closed until the provider reconciliation, legacy subscription
+# conflict check and entitlement cutover have all been implemented and tested.
+def _group_mutations_enabled():
+    return False
+
+class GroupInviteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subscriptionId: uuid.UUID
+    recipientId: uuid.UUID
+
+class GroupRespondRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    inviteId: uuid.UUID
+    accept: bool
+
+class GroupRemoveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subscriptionId: uuid.UUID
+    memberId: uuid.UUID
+
+class GroupRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    inviteId: uuid.UUID
+
+async def _group_mutation(authorization, function, fields):
+    identity = await _verified_identity(authorization)  # real verification for writes
+    if not _group_mutations_enabled():
+        raise HTTPException(409, detail={"code":"PREMIUM_GROUPS_NOT_LIVE"})
+    actor = str(uuid.UUID(identity["id"]))
+    if function == "respond" and fields.get("p_accept"):
+        # This check must be replaced with complete verified paid-provider
+        # reconciliation before enabling the feature. Never allow premature accept.
+        raise HTTPException(409, detail={"code":"PREMIUM_ACCEPT_NOT_LIVE"})
+    allowed = {"invite":"orb_premium_v2_invite","respond":"orb_premium_v2_respond",
+               "remove":"orb_premium_v2_remove","revoke":"orb_premium_v2_revoke"}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            result = await client.post(SUPABASE_URL+"/rest/v1/rpc/"+allowed[function],
+                headers=_group_service_headers(),json={"p_actor":actor,**fields})
+        if result.status_code >= 400:
+            try:
+                error = result.json()
+                code = error.get("message")
+            except ValueError:
+                code = None
+            if code in {"NOT_OWNER","INVITE_NOT_FOUND"}:
+                raise HTTPException(403,detail={"code":code})
+            if code in {"PLAN_FULL","RECIPIENT_UNAVAILABLE","INVALID_RECIPIENT",
+                        "SUBSCRIPTION_INACTIVE","NO_SHARED_PLAN","CANNOT_REMOVE_OWNER"}:
+                raise HTTPException(409,detail={"code":code})
+            raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
+        return {"userId":actor,"result":result.json()}
+    except (httpx.HTTPError,ValueError,TypeError):
+        raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"}) from None
+
+@router.post("/premium/group/invite")
+async def premium_group_invite(body: GroupInviteRequest, authorization: str | None = Header(default=None)):
+    return await _group_mutation(authorization,"invite",{"p_subscription":str(body.subscriptionId),"p_recipient":str(body.recipientId)})
+
+@router.post("/premium/group/respond")
+async def premium_group_respond(body: GroupRespondRequest, authorization: str | None = Header(default=None)):
+    return await _group_mutation(authorization,"respond",{"p_invite":str(body.inviteId),"p_accept":body.accept})
+
+@router.post("/premium/group/remove")
+async def premium_group_remove(body: GroupRemoveRequest, authorization: str | None = Header(default=None)):
+    return await _group_mutation(authorization,"remove",{"p_subscription":str(body.subscriptionId),"p_member":str(body.memberId)})
+
+@router.post("/premium/group/revoke")
+async def premium_group_revoke(body: GroupRevokeRequest, authorization: str | None = Header(default=None)):
+    return await _group_mutation(authorization,"revoke",{"p_invite":str(body.inviteId)})
+
 def _premium_payment_policy():
     # Target routing policy, NOT a production activation switch. Existing
     # checkout continues until the Asaas production integration is certified.
