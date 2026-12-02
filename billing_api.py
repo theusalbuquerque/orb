@@ -420,6 +420,21 @@ class SubscriptionCheckoutRequest(BaseModel):
         return _payment_email(value)
 
 
+# Canonical monthly catalogue for isolated sandbox checkout. Existing real
+# Mercado Pago subscriptions retain their historical plan identifiers.
+SANDBOX_TIERS = {
+    "individual": {"name": "Individual", "seats": 1, "cents": 697},
+    "duo": {"name": "Duo", "seats": 2, "cents": 1197},
+    "family": {"name": "Familia", "seats": 7, "cents": 4397},
+}
+
+class SandboxCheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan: Literal["individual", "duo", "family", "monthly"] = "individual"
+
+def _sandbox_tier(plan: str):
+    return SANDBOX_TIERS["individual" if plan == "monthly" else plan]
+
 class SubscriptionConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     checkout_ref: str = Field(min_length=32, max_length=64)
@@ -1630,7 +1645,8 @@ async def subscription_cancel(authorization: str | None = Header(default=None)):
 @router.get("/providers")
 async def providers():
     monthly_price = _configured_price("monthly")
-    yearly_price = _configured_price("yearly")
+    # Annual sales discontinued; keep historical annual records unchanged.
+    yearly_price = None
 
     return {
         "mercadoPago": {
@@ -1655,6 +1671,12 @@ async def providers():
             "yearlyPrice": yearly_price,
             "currency": "BRL",
             "source": "environment",
+            "sandboxTiers": [
+                {"id": key, "name": tier["name"], "seats": tier["seats"],
+                 "price": tier["cents"] / 100, "interval": "MONTHLY"}
+                for key, tier in SANDBOX_TIERS.items()
+            ],
+            "sharedProductionEnabled": False,
         },
         "runtime": {
             "gitCommit": os.getenv("RENDER_GIT_COMMIT", "").strip() or None,
@@ -1760,6 +1782,8 @@ def _orb_mp_failure(response: httpx.Response) -> HTTPException:
 
 @router.post("/checkout/mercadopago")
 async def create_mercado_pago_checkout(body: CheckoutRequest, checkout_ref: str | None = None):
+    if body.plan != "monthly":
+        raise HTTPException(409, detail={"code": "BILLING_PLAN_RETIRED"})
     if not MP_ACCESS_TOKEN:
         raise HTTPException(status_code=503, detail="Mercado Pago is not configured")
 
@@ -2055,35 +2079,38 @@ def _sandbox_response(row, user_id):
         link = "https://sandbox.asaas.com/checkoutSession/show?id=" + quote(row["checkout_id"], safe="")
     return {"sandbox": True, "userId": user_id, "checkoutRef": row["ref"],
             "status": row["status"], "plan": row["plan"], "amount": row["amount"],
-            "checkoutUrl": link}
+            "checkoutUrl": link,
+            "seats": SANDBOX_TIERS.get("individual" if row["plan"] == "monthly" else row["plan"], {}).get("seats", 1)}
 
 @router.post("/sandbox/asaas/checkout")
-async def asaas_sandbox_checkout(body: SubscriptionCheckoutRequest, authorization: str | None = Header(default=None)):
+async def asaas_sandbox_checkout(body: SandboxCheckoutRequest, authorization: str | None = Header(default=None)):
     logger = logging.getLogger("uvicorn.error")
     logger.info("Asaas sandbox checkout requested plan=%s", body.plan)
     identity = await _sandbox_owner(authorization)
     logger.info("Asaas sandbox checkout owner verified")
     uid = identity["id"]
-    amount = _price(body.plan)
+    plan = "individual" if body.plan == "monthly" else body.plan
+    tier = _sandbox_tier(plan)
+    amount = tier["cents"] / 100
     import time
     async with _sandbox_lock:
         with _sandbox_db() as conn:
             conn.execute("UPDATE sandbox_checkout SET status='expired' WHERE user_id=? AND status IN ('pending','creating') AND created_at < ?", (uid,time.time()-3600))
-            pending = conn.execute("SELECT * FROM sandbox_checkout WHERE user_id=? AND status IN ('pending','creating') ORDER BY created_at DESC LIMIT 1", (uid,)).fetchone()
+            pending = conn.execute("SELECT * FROM sandbox_checkout WHERE user_id=? AND status IN ('pending','creating') AND (plan=? OR (?='individual' AND plan='monthly')) ORDER BY created_at DESC LIMIT 1", (uid,plan,plan)).fetchone()
             if pending:
-                if pending["status"] == "creating" or pending["plan"] != body.plan:
+                if pending["status"] == "creating":
                     logger.info("Asaas sandbox checkout pending reservation")
                     raise HTTPException(409, detail={"code": "ASAAS_SANDBOX_PENDING"})
                 return _sandbox_response(pending, uid)
             ref = str(uuid.uuid4())
-            conn.execute("INSERT INTO sandbox_checkout(ref,user_id,plan,amount,status,created_at) VALUES(?,?,?,?,?,?)", (ref,uid,body.plan,amount,"creating",time.time()))
+            conn.execute("INSERT INTO sandbox_checkout(ref,user_id,plan,amount,status,created_at) VALUES(?,?,?,?,?,?)", (ref,uid,plan,amount,"creating",time.time()))
         payload = {
             "billingTypes": ["CREDIT_CARD"], "chargeTypes": ["RECURRENT"],
             "minutesToExpire": 60, "externalReference": ref,
             "callback": {k: PUBLIC_BASE_URL + "/api/billing/return/asaas-sandbox?result=" + v for k,v in
                          (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
-            "items": [{"name": "Orb Premium - SANDBOX", "description": "Test only - no real Premium", "quantity": 1, "value": amount}],
-            "subscription": {"cycle": "MONTHLY" if body.plan == "monthly" else "YEARLY",
+            "items": [{"name": "Orb Premium " + tier["name"] + " - SANDBOX", "description": "Test only - " + str(tier["seats"]) + " account(s); no real Premium", "quantity": 1, "value": amount}],
+            "subscription": {"cycle": "MONTHLY",
                              "nextDueDate": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")},
         }
         try:

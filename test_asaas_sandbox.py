@@ -44,6 +44,32 @@ class SandboxIsolation(unittest.TestCase):
             state=self.client.get('/api/billing/sandbox/asaas/status',params={'checkout_ref':ref}).json()
             self.assertEqual(state['status'],'paid'); self.assertNotIn('premium',state)
             self.assertFalse(self.db.exists())
+    def test_all_three_monthly_tiers(self):
+        b._sandbox_lock=asyncio.Lock()
+        client=AsyncMock()
+        client.__aenter__.return_value=client
+        client.post.side_effect=[httpx.Response(200,json={"id":"sandbox-"+tier}) for tier in ("individual","duo","family")]
+        with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=client):
+            for tier,seats,price in (("individual",1,6.97),("duo",2,11.97),("family",7,43.97)):
+                r=self.client.post("/api/billing/sandbox/asaas/checkout",json={"plan":tier})
+                self.assertEqual(r.status_code,200,r.text)
+                self.assertEqual(r.json()["amount"],price)
+                self.assertEqual(r.json()["seats"],seats)
+                payload=client.post.call_args.kwargs["json"]
+                self.assertEqual(payload["subscription"]["cycle"],"MONTHLY")
+                self.assertEqual(payload["items"][0]["value"],price)
+                self.assertEqual(self.client.post("/api/billing/sandbox/asaas/checkout",json={"plan":tier}).json()["checkoutRef"],r.json()["checkoutRef"])
+            self.assertEqual(client.post.await_count,3)
+            self.assertEqual(self.client.post("/api/billing/sandbox/asaas/checkout",json={"plan":"yearly"}).status_code,422)
+            self.assertEqual(self.client.post("/api/billing/sandbox/asaas/checkout",json={"plan":"family","amount":0.01}).status_code,422)
+            self.assertFalse(self.db.exists())
+    def test_annual_hidden_and_retired(self):
+        data=self.client.get("/api/billing/providers").json()["plans"]
+        self.assertIsNone(data["yearlyPrice"])
+        self.assertFalse(data["sharedProductionEnabled"])
+        self.assertEqual([p["seats"] for p in data["sandboxTiers"]],[1,2,7])
+        r=self.client.post("/api/billing/checkout/mercadopago",json={"customer_ref":"test-account","email":"owner@example.test","plan":"yearly"})
+        self.assertEqual(r.status_code,409)
     def test_legacy_endpoint_blocked(self):
         r=self.client.post('/api/billing/checkout/asaas',json={'customer_ref':'test-account','email':'owner@example.test','plan':'monthly'})
         self.assertEqual(r.status_code,403,r.text)
