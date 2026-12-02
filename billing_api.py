@@ -3110,10 +3110,13 @@ async def asaas_sandbox_checkout(body: SandboxCheckoutRequest, authorization: st
             raise HTTPException(503, detail={"code": "ASAAS_SANDBOX_NETWORK"}) from exc
         logger.info("Asaas sandbox checkout upstream HTTP=%s", response.status_code)
         if response.status_code >= 400:
-            if response.status_code < 500:
+            summary=_sandbox_checkout_error_summary(response)
+            logger.warning("Asaas sandbox checkout rejected HTTP=%s codes=%s fields=%s",summary["providerStatus"],summary["providerCodes"],summary["fields"])
+            if response.status_code in (400,401,403,422):
                 with _sandbox_db() as conn:
                     conn.execute("UPDATE sandbox_checkout SET status='failed' WHERE ref=? AND status='creating'", (ref,))
-            raise HTTPException(502, detail={"code": "ASAAS_SANDBOX_CHECKOUT_FAILED", "providerStatus": response.status_code})
+            raise HTTPException(502, detail={"code": "ASAAS_SANDBOX_CHECKOUT_FAILED", **summary,
+                "providerCode":summary["providerCodes"][0] if summary["providerCodes"] else None})
         checkout_id = str(response.json().get("id") or "")
         if not checkout_id:
             raise HTTPException(502, detail={"code": "ASAAS_SANDBOX_INVALID_CHECKOUT"})
@@ -3135,6 +3138,96 @@ def _sandbox_deferred_table(conn):
         checkout_id TEXT UNIQUE, state TEXT NOT NULL, created_at REAL NOT NULL)""")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS sandbox_deferred_one_open
         ON sandbox_deferred_renewal(user_id) WHERE state IN ('creating','created','review')""")
+
+def _sandbox_checkout_error_summary(response):
+    import re
+    try:
+        errors=response.json().get("errors",[])
+    except (ValueError,AttributeError):
+        errors=[]
+    codes=[]
+    fields=set()
+    for item in errors[:8] if isinstance(errors,list) else []:
+        if not isinstance(item,dict): continue
+        code=item.get("code")
+        if isinstance(code,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}",code):
+            codes.append(code)
+        desc=str(item.get("description") or "").casefold()
+        # Never log raw provider messages: they may contain customer data.
+        for field,patterns in {"due_date":("nextduedate","vencimento","due date"),
+            "end_date":("enddate","data final","end date"),
+            "callback":("callback","url"),"amount":("valor","amount","value"),
+            "recurrence":("recorr","recurrent","subscription","assinatura"),
+            "authentication":("api key","access_token","autentica")}.items():
+            if any(pattern in desc for pattern in patterns): fields.add(field)
+    return {"providerStatus":response.status_code,"providerCodes":sorted(set(codes)),"fields":sorted(fields)}
+
+async def _sandbox_list_records(client,resource,params):
+    r=await client.get(ASAAS_SANDBOX_URL+"/"+resource,
+        headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"},
+        params={**params,"limit":100})
+    r.raise_for_status()
+    data=r.json()
+    rows=data.get("data")
+    if not isinstance(rows,list) or data.get("hasMore") is not False or any(not isinstance(x,dict) for x in rows):
+        raise ValueError("incomplete sandbox listing")
+    return rows
+
+async def _sandbox_unbound_recovery(row):
+    # Only a sandbox reservation with no delivered checkout URL can be
+    # abandoned. Check for any linked payment/subscription first.
+    import time
+    if row["state"]!="creating" or row["checkout_id"] is not None or time.time()-row["created_at"]<120:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            payments=await _sandbox_list_records(client,"payments",{"externalReference":row["ref"]})
+            subscriptions=await _sandbox_list_records(client,"subscriptions",{"externalReference":row["ref"],"includeDeleted":"true"})
+        # Any result, even an unexpected one, blocks recovery.
+        return not payments and not subscriptions
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError):
+        return False
+
+async def _sandbox_conventional_evidence(uid):
+    # Use ONLY locally linked conventional test checkouts for this owner.
+    # No broad search of customer records or use of the production API.
+    with _sandbox_db() as conn:
+        rows=conn.execute("SELECT * FROM sandbox_checkout WHERE user_id=? AND checkout_id IS NOT NULL ORDER BY created_at DESC LIMIT 5",(uid,)).fetchall()
+    results=[]
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        for row in rows:
+            cid=_asaas_provider_id(row["checkout_id"])
+            if not cid: continue
+            payments=await _sandbox_list_records(client,"payments",{"checkoutSession":cid})
+            for pay in payments:
+                if pay.get("checkoutSession")!=cid: continue
+                sid=_asaas_provider_id(pay.get("subscription"))
+                pid=_asaas_provider_id(pay.get("id"))
+                if not sid or not pid or pay.get("deleted") is True: continue
+                r=await client.get(ASAAS_SANDBOX_URL+"/subscriptions/"+sid,
+                    headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+                r.raise_for_status()
+                sub=r.json()
+                if (sub.get("id")!=sid or sub.get("customer")!=pay.get("customer")
+                    or sub.get("billingType")!="CREDIT_CARD" or sub.get("cycle")!="MONTHLY"
+                    or pay.get("billingType")!="CREDIT_CARD" or sub.get("deleted") is True): continue
+                from decimal import Decimal
+                try:
+                    cents=int(Decimal(str(pay["value"]))*100)
+                    if Decimal(str(pay["value"]))*100!=cents or Decimal(str(sub["value"]))*100!=cents or Decimal(str(row["amount"]))*100!=cents: continue
+                except (ValueError,ArithmeticError,TypeError,KeyError): continue
+                def safe_date(value):
+                    from datetime import date
+                    try: return date.fromisoformat(value).isoformat()
+                    except (TypeError,ValueError): return None
+                status=pay.get("status")
+                if status not in {"PENDING","CONFIRMED","RECEIVED","AUTHORIZED","OVERDUE","REFUNDED","AWAITING_RISK_ANALYSIS","RECEIVED_IN_CASH","REFUND_REQUESTED","REFUND_IN_PROGRESS","CHARGEBACK_REQUESTED","CHARGEBACK_DISPUTE","AWAITING_CHARGEBACK_REVERSAL","DUNNING_REQUESTED","DUNNING_RECEIVED","PARTIALLY_REFUNDED"}: status="UNKNOWN"
+                result={"plan":row["plan"],"amountCents":cents,"paymentStatus":status,
+                    "subscriptionStatus":sub.get("status") if sub.get("status") in ("ACTIVE","INACTIVE","EXPIRED") else "UNKNOWN",
+                    "dueDate":safe_date(pay.get("dueDate")),"nextDueDate":safe_date(sub.get("nextDueDate")),
+                    "paymentDate":safe_date(pay.get("paymentDate") or pay.get("confirmedDate"))}
+                if result not in results: results.append(result)
+    return results
 
 def _sandbox_deferred_payload(ref, plan, first_due):
     tier=_sandbox_tier(plan)
@@ -3170,10 +3263,16 @@ async def sandbox_deferred_renewal(body:SandboxDeferredRenewalRequest,authorizat
         with _sandbox_db() as conn:
             _sandbox_deferred_table(conn)
             existing=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE user_id=? AND state IN ('creating','created','review')",(uid,)).fetchone()
-            if existing:
-                if existing["plan"]==body.plan and existing["state"]=="created" and time.time()-existing["created_at"]<3300:
-                    return _sandbox_deferred_response(existing)
+        if existing:
+            if existing["plan"]==body.plan and existing["state"]=="created" and time.time()-existing["created_at"]<3300:
+                return _sandbox_deferred_response(existing)
+            if not await _sandbox_unbound_recovery(existing):
                 raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_DEFERRED_REVIEW_REQUIRED"})
+            with _sandbox_db() as conn:
+                updated=conn.execute("UPDATE sandbox_deferred_renewal SET state='abandoned' WHERE ref=? AND state='creating' AND checkout_id IS NULL",(existing["ref"],)).rowcount
+                if updated!=1: raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_DEFERRED_REVIEW_REQUIRED"})
+            _billing_logger.info("Asaas sandbox unbound attempt abandoned after read-only reference checks; no checkout URL delivered")
+        with _sandbox_db() as conn:
             ref=str(uuid.uuid4())
             conn.execute("INSERT INTO sandbox_deferred_renewal(ref,user_id,plan,amount_cents,first_due,state,created_at) VALUES(?,?,?,?,?,?,?)",
                 (ref,uid,body.plan,_sandbox_tier(body.plan)["cents"],due,"creating",time.time()))
@@ -3181,6 +3280,13 @@ async def sandbox_deferred_renewal(body:SandboxDeferredRenewalRequest,authorizat
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
                 r=await client.post(ASAAS_SANDBOX_URL+"/checkouts",json=_sandbox_deferred_payload(ref,body.plan,due),
                     headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+            if r.status_code in (400,401,403,422):
+                summary=_sandbox_checkout_error_summary(r)
+                with _sandbox_db() as conn:
+                    conn.execute("UPDATE sandbox_deferred_renewal SET state='rejected' WHERE ref=? AND state='creating' AND checkout_id IS NULL",(ref,))
+                _billing_logger.warning("Asaas deferred checkout rejected HTTP=%s codes=%s fields=%s",summary["providerStatus"],summary["providerCodes"],summary["fields"])
+                raise HTTPException(502,detail={"code":"ASAAS_SANDBOX_DEFERRED_REJECTED",**summary,
+                    "providerCode":summary["providerCodes"][0] if summary["providerCodes"] else None})
             r.raise_for_status()
             cid=_asaas_provider_id(r.json().get("id"))
             if not cid: raise ValueError("missing checkout")
@@ -3255,6 +3361,15 @@ async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID|None=None,autho
         raise HTTPException(404,detail={"code":"ASAAS_SANDBOX_NOT_FOUND"})
     result=_sandbox_deferred_response(item)
     cid=_asaas_provider_id(item["checkout_id"])
+    try:
+        conventional=await _sandbox_conventional_evidence(uid)
+        for entry in conventional:
+            _billing_logger.info("Asaas sandbox conventional evidence plan=%s cents=%s payment=%s recurrence=%s due=%s next=%s",
+                entry["plan"],entry["amountCents"],entry["paymentStatus"],entry["subscriptionStatus"],entry["dueDate"],entry["nextDueDate"])
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError):
+        conventional=[]
+        _billing_logger.warning("Asaas sandbox conventional evidence unavailable")
+    result["conventionalEvidence"]=conventional
     if not cid:
         return {**result,"evidence":"checkout_creation_review","authorizationVerified":False}
     headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"}
@@ -3315,6 +3430,10 @@ def _sandbox_deferred_event(conn,body,event):
     if (ref not in (None,"",row["ref"]) or row["checkout_id"] not in (None,cid)):
         raise HTTPException(409,detail="Deferred checkout mismatch")
     state=row["state"]
+    if state in ("abandoned","rejected"):
+        conn.execute("UPDATE sandbox_deferred_renewal SET checkout_id=COALESCE(checkout_id,?) WHERE ref=?",(cid,row["ref"]))
+        _billing_logger.warning("Late Asaas sandbox event for closed unbound attempt; event=%s",event)
+        return
     if event=="CHECKOUT_CREATED" and state=="creating":
         state="created"
     elif event=="CHECKOUT_PAID":

@@ -107,6 +107,71 @@ class DeferredRenewalTests(unittest.TestCase):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,409)
             self.assertEqual(upstream.post.await_count,1)
         self.assertFalse(self.db.exists())
+    def test_unbound_recovery_and_new_attempt(self):
+        import time
+        b._sandbox_lock=asyncio.Lock()
+        with b._sandbox_db() as conn:
+            b._sandbox_deferred_table(conn)
+            ref=str(uuid.uuid4())
+            conn.execute("INSERT INTO sandbox_deferred_renewal(ref,user_id,plan,amount_cents,first_due,state,created_at) VALUES(?,?,?,?,?,?,?)",
+                (ref,self.owner["id"],"duo",1197,"2027-01-15","creating",time.time()-180))
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        upstream.get.return_value=httpx.Response(200,json={"data":[],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))
+        upstream.post.return_value=httpx.Response(200,json={"id":"chk_recovered"},request=httpx.Request("POST",b.ASAAS_SANDBOX_URL+"/checkouts"))
+        with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            r=self.client.post(self.path,json={"plan":"duo"})
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertNotEqual(r.json()["checkoutRef"],ref)
+            self.assertEqual(upstream.get.await_count,2)
+            self.assertEqual(upstream.post.await_count,1)
+            with b._sandbox_db() as conn:
+                self.assertEqual(conn.execute("SELECT state FROM sandbox_deferred_renewal WHERE ref=?",(ref,)).fetchone()["state"],"abandoned")
+        self.assertFalse(self.db.exists())
+    def test_unbound_with_provider_record_stays_blocked(self):
+        import time
+        b._sandbox_lock=asyncio.Lock()
+        with b._sandbox_db() as conn:
+            b._sandbox_deferred_table(conn)
+            conn.execute("INSERT INTO sandbox_deferred_renewal(ref,user_id,plan,amount_cents,first_due,state,created_at) VALUES(?,?,?,?,?,?,?)",
+                (str(uuid.uuid4()),self.owner["id"],"duo",1197,"2027-01-15","creating",time.time()-180))
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        upstream.get.return_value=httpx.Response(200,json={"data":[{"id":"sub_1"}],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/subscriptions"))
+        with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,409)
+            upstream.post.assert_not_awaited()
+    def test_rejected_request_releases_and_redacts(self):
+        b._sandbox_lock=asyncio.Lock()
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        upstream.post.side_effect=[httpx.Response(400,json={"errors":[{"code":"invalid_object","description":"nextDueDate invalid private@example.test"}]},request=httpx.Request("POST",b.ASAAS_SANDBOX_URL+"/checkouts")),
+            httpx.Response(200,json={"id":"chk_2"},request=httpx.Request("POST",b.ASAAS_SANDBOX_URL+"/checkouts"))]
+        with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            r=self.client.post(self.path,json={"plan":"duo"})
+            self.assertEqual(r.status_code,502,r.text)
+            self.assertEqual(r.json()["detail"]["providerCodes"],["invalid_object"])
+            self.assertIn("due_date",r.json()["detail"]["fields"])
+            self.assertNotIn("private@example.test",r.text)
+            self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,200)
+            self.assertEqual(upstream.post.await_count,2)
+    def test_conventional_evidence_is_linked_and_redacted(self):
+        import time
+        with b._sandbox_db() as conn:
+            conn.execute("INSERT INTO sandbox_checkout(ref,user_id,plan,amount,status,checkout_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                (str(uuid.uuid4()),self.owner["id"],"duo",11.97,"paid","chk_1",time.time()))
+            conn.execute("INSERT INTO sandbox_checkout(ref,user_id,plan,amount,status,checkout_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                (str(uuid.uuid4()),"other","duo",11.97,"paid","chk_other",time.time()))
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        pay={**self.payment,"id":"pay_1","status":"CONFIRMED","paymentDate":"2027-01-15","creditCard":{"creditCardNumber":"private"}}
+        sub={**self.sub,"nextDueDate":"2027-02-15"}
+        upstream.get.side_effect=[httpx.Response(200,json={"data":[pay,{**pay,"checkoutSession":"chk_other"}],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments")),
+            httpx.Response(200,json=sub,request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/subscriptions/sub_1"))]
+        with patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            result=asyncio.run(b._sandbox_conventional_evidence(self.owner["id"]))
+        self.assertEqual(len(result),1)
+        self.assertEqual(result[0]["amountCents"],1197)
+        self.assertEqual(result[0]["paymentStatus"],"CONFIRMED")
+        self.assertEqual(result[0]["nextDueDate"],"2027-02-15")
+        self.assertNotIn("private",str(result))
+        self.assertEqual(upstream.get.await_count,2)
     def test_owner_and_environment_required(self):
         with patch.object(b,"_verified_identity",AsyncMock(return_value={**self.owner,"developer":False})):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,403)
