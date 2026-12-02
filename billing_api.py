@@ -1845,6 +1845,60 @@ async def premium_plan_change_quote(body:PremiumPlanChangeQuoteRequest,authoriza
         raise HTTPException(503,detail={"code":"PREMIUM_PLAN_QUOTE_UNAVAILABLE"})
     return {"userId":actor,**value,"executionEnabled":False,"draftOnly":True}
 
+async def _reprice_provider_payments(contract):
+    creds=_asaas_production_credentials()
+    if not creds or not _asaas_provider_id(contract):
+        raise HTTPException(503,detail={"code":"ASAAS_PROVIDER_READ_FAILED"})
+    rows=[]
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        for offset in range(0,10000,100):
+            r=await client.get(ASAAS_PRODUCTION_URL+"/subscriptions/"+contract+"/payments",
+                params={"offset":offset,"limit":100},
+                headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+            r.raise_for_status()
+            obj=r.json()
+            if not isinstance(obj.get("data"),list) or type(obj.get("hasMore")) is not bool:
+                raise ValueError("Incomplete provider listing")
+            rows.extend(obj["data"])
+            if not obj["hasMore"]: return rows
+    raise ValueError("Provider listing limit exceeded")
+
+@router.get("/premium/plan-change/reprice/{quote_id}")
+async def premium_reprice_preflight(quote_id:uuid.UUID,authorization:str|None=Header(default=None)):
+    from premium_reprice import prepare_reprice,PRICES
+    from datetime import timedelta
+    from decimal import Decimal
+    identity=await _verified_identity(authorization)
+    if identity.get("developer"):
+        raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    actor=str(uuid.UUID(identity["id"]))
+    ctx=await _billing_rpc("orb_reprice_context",{"p_actor":actor,"p_quote":str(quote_id)})
+    try:
+        if ctx.get("executionEnabled") is not False or ctx["renewalCents"]!=PRICES[ctx["target"]]:
+            raise ValueError("Invalid quote")
+        contract=ctx["contract"]
+        receipt=await _asaas_verified_object("payments",ctx["receipt"])
+        sub=await _asaas_verified_object("subscriptions",contract)
+        if (receipt.get("subscription")!=contract or receipt.get("customer")!=sub.get("customer")
+            or receipt.get("status") not in ("CONFIRMED","RECEIVED") or receipt.get("deleted") is True
+            or receipt.get("billingType")!="CREDIT_CARD" or Decimal(str(receipt["value"]))*100!=ctx["paidCents"]):
+            raise ValueError("Receipt changed")
+        payments=await _reprice_provider_payments(contract)
+        if len([p for p in payments if p.get("id")==receipt["id"] and p.get("status")==receipt["status"] and p.get("value")==receipt["value"]])!=1:
+            raise ValueError("Receipt absent from listing")
+        # Match the existing receipt convention: midnight Brazil UTC-03.
+        tz=timezone(timedelta(hours=-3))
+        renewal=datetime.fromisoformat(ctx["renewal"].replace("Z","+00:00")).astimezone(tz).date()
+        today=datetime.now(tz).date()
+        plan=prepare_reprice(sub,payments,contract=contract,customer=sub["customer"],
+            current=ctx["current"],target=ctx["target"],renewal=renewal,now=today)
+    except (httpx.HTTPError,ValueError,TypeError,KeyError,AttributeError,ArithmeticError):
+        raise HTTPException(409,detail={"code":"REPRICE_PROVIDER_REVIEW_REQUIRED"}) from None
+    return {"userId":actor,"quoteId":str(quote_id),"fromTier":ctx["current"],"toTier":ctx["target"],
+        "chargeNowCents":ctx["chargeCents"],"nextRenewalCents":plan["target_cents"],
+        "nextRenewalDate":renewal.isoformat(),"updatePendingPayments":plan["payload"]["updatePendingPayments"],
+        "providerPreflightPassed":True,"executionEnabled":False,"entitlementGranted":False}
+
 async def _plan_switch_journal(actor, quote_id, action):
     value=await _billing_rpc("orb_switch_journal_draft",{
         "p_actor":actor,"p_quote":str(quote_id),"p_action":action})
