@@ -1574,7 +1574,7 @@ async def subscription_for_identity(
     if courtesy["premium"]:
         return _subscription_state(identity, courtesy)
 
-    if _shared_entitlements_enabled():
+    if _shared_entitlements_enabled() or _asaas_pilot_identity(identity):
         shared=await _verified_shared_entitlement(identity)
         if shared is not None:
             return shared
@@ -2073,8 +2073,8 @@ async def _asaas_production_webhook_configuration():
     if not creds:
         return {"status":"not_configured"}
     expected = PUBLIC_BASE_URL.rstrip("/") + "/api/billing/webhooks/asaas-production"
-    required = {"PAYMENT_CONFIRMED","PAYMENT_RECEIVED","PAYMENT_REFUNDED",
-                "PAYMENT_OVERDUE","SUBSCRIPTION_DELETED","CHECKOUT_PAID"}
+    required = (_ASAAS_SETTLEMENT_EVENTS | _ASAAS_REVERSAL_EVENTS |
+                _ASAAS_SUBSCRIPTION_STOP_EVENTS | {"PAYMENT_OVERDUE","CHECKOUT_PAID"})
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
             r = await client.get(ASAAS_PRODUCTION_URL+"/webhooks",
@@ -2427,7 +2427,7 @@ async def _asaas_reconciliation_loop():
     while True:
         try:
             await _asaas_reconciliation_batch()
-            if _asaas_activation_enabled():
+            if _asaas_activation_enabled() or _asaas_pilot_owner():
                 await _asaas_activation_batch()
         except asyncio.CancelledError:
             raise
@@ -2452,6 +2452,24 @@ async def _stop_asaas_reconciliation():
         except asyncio.CancelledError:
             pass
         _asaas_worker_task=None
+
+def _asaas_pilot_owner():
+    # No pilot is configured by default. Keep this owner configured after
+    # closing pilot checkout so already paid access and cancellation survive.
+    raw=os.getenv("ORB_ASAAS_PILOT_OWNER","").strip()
+    try:
+        actor=str(uuid.UUID(raw))
+        return actor if actor==raw and uuid.UUID(actor).int else None
+    except (ValueError,TypeError,AttributeError):
+        return None
+
+def _asaas_pilot_identity(identity):
+    actor=_asaas_pilot_owner()
+    return actor is not None and identity.get("id")==actor and identity.get("developer") is False
+
+def _asaas_pilot_checkout_enabled(identity,plan):
+    return (_asaas_pilot_identity(identity) and plan=="individual"
+        and os.getenv("ORB_ASAAS_PILOT_CHECKOUT","")=="APPROVED_INDIVIDUAL_PILOT")
 
 def _asaas_sales_enabled():
     # Deliberate deployment gate: cannot be toggled by an app or env typo.
@@ -2536,7 +2554,7 @@ def _production_checkout_response(actor,intent_id,checkout_id,plan):
         "currency":"BRL","requiresConfirmation":False}
 
 async def _create_production_checkout(identity,authorization,plan):
-    if not _asaas_sales_enabled():
+    if not _asaas_sales_enabled() and not _asaas_pilot_checkout_enabled(identity,plan):
         raise HTTPException(503,detail={"code":"ASAAS_SALES_DISABLED"})
     creds=_asaas_production_credentials()
     if not creds:
@@ -2615,7 +2633,9 @@ async def _asaas_activation_identity(owner_id):
 
 async def _asaas_activate_claim(receipt):
     if not _asaas_activation_enabled():
-        raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_DISABLED"})
+        pilot=_asaas_pilot_owner()
+        if not pilot or receipt.get("ownerId")!=pilot or receipt.get("planId")!="individual" or receipt.get("amountCents")!=697:
+            raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_DISABLED"})
     try:
         actor=str(uuid.UUID(receipt["ownerId"]))
         intent_id=str(uuid.UUID(receipt["intentId"]))
@@ -2661,9 +2681,13 @@ async def _asaas_activate_claim(receipt):
     return result
 
 async def _asaas_activation_batch():
-    if not _asaas_activation_enabled():
-        return {"claimed":0,"applied":0,"enabled":False}
-    batch=await _billing_rpc("orb_premium_v2_claim_activation",{"p_limit":1})
+    if _asaas_activation_enabled():
+        batch=await _billing_rpc("orb_premium_v2_claim_activation",{"p_limit":1})
+    else:
+        pilot=_asaas_pilot_owner()
+        if not pilot:
+            return {"claimed":0,"applied":0,"enabled":False}
+        batch=await _billing_rpc("orb_premium_v2_claim_pilot_activation",{"p_limit":1,"p_actor":pilot})
     if not isinstance(batch,list) or len(batch)>1:
         raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_INVALID_BATCH"})
     applied=0
@@ -2706,7 +2730,7 @@ async def subscription_checkout(body: SubscriptionCheckoutRequest, authorization
 
 
 async def _checkout_for_identity(body: SubscriptionCheckoutRequest, identity: dict[str, Any], authorization: str | None):
-    if _asaas_sales_enabled():
+    if _asaas_sales_enabled() or _asaas_pilot_identity(identity):
         raise HTTPException(409,detail={"code":"USE_ASAAS_CHECKOUT"})
     courtesy = await _verified_courtesy_entitlement(authorization)
     if courtesy["premium"] and not identity["developer"]:
@@ -2823,7 +2847,7 @@ async def _cancel_asaas_for_identity(identity):
 @router.post("/subscription/cancel")
 async def subscription_cancel(authorization: str | None = Header(default=None)):
     identity = await _verified_identity(authorization)
-    if _shared_entitlements_enabled():
+    if _shared_entitlements_enabled() or _asaas_pilot_identity(identity):
         group_result=await _cancel_asaas_for_identity(identity)
         if group_result is not None:
             return group_result
