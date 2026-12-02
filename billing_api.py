@@ -2433,9 +2433,66 @@ async def subscription_confirm(body: SubscriptionConfirmRequest, authorization: 
     return _subscription_state(identity)
 
 
+async def _asaas_remove_recurrence(provider_id):
+    # Only called with a provider ID retrieved from our owner-scoped,
+    # service-only contract projection. Never accept an ID from Android.
+    if not _asaas_provider_id(provider_id):
+        raise HTTPException(409,detail={"code":"ASAAS_CANCELLATION_INVALID_LINK"})
+    obj=await _asaas_verified_object("subscriptions",provider_id,allow_missing=True)
+    if obj is None or obj.get("deleted") is True:
+        return
+    creds=_asaas_production_credentials()
+    if not creds:
+        raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            r=await client.delete(ASAAS_PRODUCTION_URL+"/subscriptions/"+provider_id,
+                headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+        if r.status_code!=404:
+            r.raise_for_status()
+    except httpx.HTTPError:
+        raise HTTPException(503,detail={"code":"ASAAS_CANCELLATION_REVIEW_REQUIRED"}) from None
+    # Confirm definitive deletion; INACTIVE is only a temporary suspension.
+    obj=await _asaas_verified_object("subscriptions",provider_id,allow_missing=True)
+    if obj is not None and obj.get("deleted") is not True:
+        raise HTTPException(503,detail={"code":"ASAAS_CANCELLATION_NOT_CONFIRMED"})
+
+async def _cancel_asaas_for_identity(identity):
+    actor=str(uuid.UUID(identity["id"]))
+    async with _checkout_locks.setdefault(actor,asyncio.Lock()):
+        ctx=await _billing_rpc("orb_premium_v2_cancel_context",{"p_actor":actor})
+        if ctx is None:
+            return None
+        if not isinstance(ctx,dict) or ctx.get("role") not in ("owner","member"):
+            raise HTTPException(503,detail={"code":"ASAAS_CANCELLATION_INVALID_CONTEXT"})
+        if ctx["role"]!="owner":
+            raise HTTPException(403,detail={"code":"PREMIUM_GROUP_OWNER_ONLY"})
+        try:
+            gid=str(uuid.UUID(ctx["groupId"]))
+            sid=_asaas_provider_id(ctx.get("providerId"))
+            if not sid: raise ValueError("missing provider id")
+        except (ValueError,TypeError,KeyError,AttributeError):
+            raise HTTPException(503,detail={"code":"ASAAS_CANCELLATION_INVALID_CONTEXT"}) from None
+        await _asaas_remove_recurrence(sid)
+        result=await _billing_rpc("orb_premium_v2_confirm_cancel",{"p_actor":actor,"p_group":gid,"p_provider_id":sid})
+        if not isinstance(result,dict) or result.get("cancelled") is not True or result.get("groupId")!=gid:
+            raise HTTPException(503,detail={"code":"ASAAS_CANCELLATION_STORAGE_UNAVAILABLE"})
+        state=await _verified_shared_entitlement(identity)
+        if state is None:
+            state={"userId":actor,"premium":False,"provider":"asaas","premiumSource":"billing",
+                "premiumPlan":None,"currency":"BRL","checkoutRef":None,"developer":False,
+                "amount":0.0,"premiumExpiresAt":None}
+        # Existing Android clients expect "canceled" as the command result;
+        # the separate GET /subscription still reports active paid access.
+        return {**state,"status":"canceled","billingActive":False,"nextRenewalAt":None}
+
 @router.post("/subscription/cancel")
 async def subscription_cancel(authorization: str | None = Header(default=None)):
     identity = await _verified_identity(authorization)
+    if _shared_entitlements_enabled():
+        group_result=await _cancel_asaas_for_identity(identity)
+        if group_result is not None:
+            return group_result
     rows = _account_rows(identity)
     for row in rows:
         if row["status"] not in ("active", "pending", "paused", "past_due"):
