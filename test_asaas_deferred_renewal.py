@@ -65,6 +65,48 @@ class DeferredRenewalTests(unittest.TestCase):
                 self.assertEqual(self.client.get(self.path+"/status",params={"checkout_ref":data["checkoutRef"]}).status_code,404)
             self.assertEqual(upstream.get.call_args.args[0],b.ASAAS_SANDBOX_URL+"/payments")
         self.assertFalse(self.db.exists())
+    def test_signed_expiry_releases_reservation(self):
+        b._sandbox_lock=asyncio.Lock()
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        upstream.post.side_effect=[httpx.Response(200,json={"id":cid},request=httpx.Request("POST",b.ASAAS_SANDBOX_URL+"/checkouts")) for cid in ("chk_first","chk_second")]
+        upstream.get.return_value=httpx.Response(200,json={"data":[],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))
+        with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            first=self.client.post(self.path,json={"plan":"duo"}).json()
+            event={"id":"evt_expire","event":"CHECKOUT_EXPIRED","checkout":{"id":"chk_first","externalReference":first["checkoutRef"],"status":"EXPIRED"}}
+            path="/api/billing/webhooks/asaas"
+            self.assertEqual(self.client.post(path,json=event).status_code,401)
+            self.assertEqual(self.client.post(self.path,json={"plan":"family"}).status_code,409)
+            headers={"asaas-access-token":"test-token"}
+            self.assertEqual(self.client.post(path,json=event,headers=headers).status_code,200)
+            self.assertTrue(self.client.post(path,json=event,headers=headers).json()["duplicate"])
+            expired=self.client.get(self.path+"/status",params={"checkout_ref":first["checkoutRef"]}).json()
+            self.assertEqual(expired["state"],"expired")
+            self.assertIsNone(expired["checkoutUrl"])
+            second=self.client.post(self.path,json={"plan":"family"})
+            self.assertEqual(second.status_code,200,second.text)
+            self.assertNotEqual(second.json()["checkoutRef"],first["checkoutRef"])
+            self.assertEqual(upstream.post.await_count,2)
+        self.assertFalse(self.db.exists())
+    def test_paid_event_holds_checkout_and_no_real_entitlement(self):
+        b._sandbox_lock=asyncio.Lock()
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        upstream.post.return_value=httpx.Response(200,json={"id":"chk_1"},request=httpx.Request("POST",b.ASAAS_SANDBOX_URL+"/checkouts"))
+        upstream.get.return_value=httpx.Response(200,json={"data":[],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))
+        with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            data=self.client.post(self.path,json={"plan":"duo"}).json()
+            path="/api/billing/webhooks/asaas";headers={"asaas-access-token":"test-token"}
+            checkout={"id":"chk_1","externalReference":data["checkoutRef"]}
+            self.assertEqual(self.client.post(path,json={"id":"evt_paid","event":"CHECKOUT_PAID","checkout":{**checkout,"status":"PAID"}},headers=headers).status_code,200)
+            # A late expiry cannot overwrite an observed completed checkout.
+            self.assertEqual(self.client.post(path,json={"id":"evt_late","event":"CHECKOUT_EXPIRED","checkout":{**checkout,"status":"EXPIRED"}},headers=headers).status_code,200)
+            result=self.client.get(self.path+"/status").json()
+            self.assertEqual(result["state"],"review")
+            self.assertIsNone(result["checkoutUrl"])
+            self.assertFalse(result["authorizationVerified"])
+            self.assertFalse(result["entitlementGranted"])
+            self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,409)
+            self.assertEqual(upstream.post.await_count,1)
+        self.assertFalse(self.db.exists())
     def test_owner_and_environment_required(self):
         with patch.object(b,"_verified_identity",AsyncMock(return_value={**self.owner,"developer":False})):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,403)

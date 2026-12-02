@@ -3151,7 +3151,7 @@ def _sandbox_deferred_response(row):
     cid=row["checkout_id"]
     return {"sandbox":True,"userId":row["user_id"],"checkoutRef":row["ref"],"plan":row["plan"],
         "firstDueDate":row["first_due"],"renewalCents":row["amount_cents"],"expectedChargeNowCents":0,
-        "state":row["state"],"checkoutUrl":"https://sandbox.asaas.com/checkoutSession/show?id="+quote(cid,safe="") if cid else None,
+         "state":row["state"],"checkoutUrl":"https://sandbox.asaas.com/checkoutSession/show?id="+quote(cid,safe="") if cid and row["state"]=="created" else None,
         "entitlementGranted":False,"productionEnabled":False}
 
 @router.post("/sandbox/asaas/deferred-renewal")
@@ -3188,7 +3188,12 @@ async def sandbox_deferred_renewal(body:SandboxDeferredRenewalRequest,authorizat
             # Retain the attempt. Do not blindly create a second recurrence.
             raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_DEFERRED_REVIEW_REQUIRED"}) from None
         with _sandbox_db() as conn:
-            conn.execute("UPDATE sandbox_deferred_renewal SET checkout_id=?,state='created' WHERE ref=? AND state='creating'",(cid,ref))
+            row=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE ref=?",(ref,)).fetchone()
+            if row is None or row["checkout_id"] not in (None,cid):
+                raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_DEFERRED_REVIEW_REQUIRED"})
+            # A signed callback can arrive before the POST response. Preserve
+            # terminal/review states, rather than reopening a completed checkout.
+            conn.execute("UPDATE sandbox_deferred_renewal SET checkout_id=COALESCE(checkout_id,?),state=CASE WHEN state='creating' THEN 'created' ELSE state END WHERE ref=?",(cid,ref))
             return _sandbox_deferred_response(conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE ref=?",(ref,)).fetchone())
 
 def _sandbox_deferred_evidence(row,payments,subscription):
@@ -3287,6 +3292,39 @@ async def asaas_sandbox_status(checkout_ref: str = Query(..., min_length=36, max
         raise HTTPException(404, detail={"code":"ASAAS_SANDBOX_NOT_FOUND"})
     return _sandbox_response(row, identity["id"])
 
+def _sandbox_deferred_event(conn,body,event):
+    if event not in {"CHECKOUT_CREATED","CHECKOUT_PAID","CHECKOUT_CANCELED","CHECKOUT_EXPIRED"}:
+        return
+    checkout=body.get("checkout")
+    if not isinstance(checkout,dict):
+        return
+    cid=_asaas_provider_id(checkout.get("id"))
+    ref=checkout.get("externalReference")
+    if not cid:
+        return
+    expected={"CHECKOUT_CREATED":"ACTIVE","CHECKOUT_PAID":"PAID",
+        "CHECKOUT_CANCELED":"CANCELED","CHECKOUT_EXPIRED":"EXPIRED"}[event]
+    if checkout.get("status") not in (None,expected):
+        raise HTTPException(409,detail="Deferred checkout event status mismatch")
+    _sandbox_deferred_table(conn)
+    row=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE checkout_id=?",(cid,)).fetchone()
+    if row is None and isinstance(ref,str):
+        row=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE ref=?",(ref,)).fetchone()
+    if row is None:
+        return
+    if (ref not in (None,"",row["ref"]) or row["checkout_id"] not in (None,cid)):
+        raise HTTPException(409,detail="Deferred checkout mismatch")
+    state=row["state"]
+    if event=="CHECKOUT_CREATED" and state=="creating":
+        state="created"
+    elif event=="CHECKOUT_PAID":
+        # A checkout completion is not proof of a paid receipt nor of a
+        # card authorization valid for future renewals. Keep it reserved.
+        state="review"
+    elif event in ("CHECKOUT_CANCELED","CHECKOUT_EXPIRED") and state in ("creating","created"):
+        state="canceled" if event=="CHECKOUT_CANCELED" else "expired"
+    conn.execute("UPDATE sandbox_deferred_renewal SET checkout_id=COALESCE(checkout_id,?),state=? WHERE ref=?",(cid,state,row["ref"]))
+
 def _sandbox_event(body: dict):
     event = str(body.get("event") or "")
     eid = str(body.get("id") or "")
@@ -3302,6 +3340,7 @@ def _sandbox_event(body: dict):
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM sandbox_events WHERE id=?", (eid,)).fetchone():
             return {"ok": True, "sandbox": True, "duplicate": True}
+        _sandbox_deferred_event(conn,body,event)
         row = conn.execute("""SELECT * FROM sandbox_checkout WHERE
             (?<>'' AND checkout_id=?) OR (?<>'' AND subscription_id=?) OR (?<>'' AND ref=?)""",
             (cid,cid,sid,sid,ref,ref)).fetchone()
