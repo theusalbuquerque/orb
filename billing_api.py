@@ -3521,6 +3521,36 @@ async def _retirement_fixture_status(uid,slot):
             "pendingWithoutCaptureObserved":assessment.get("pendingWithoutCaptureObserved",False),
             "authorizationVerified":False}
 
+@router.post("/sandbox/asaas/reprice/restore-duo")
+async def sandbox_reprice_restore_duo(authorization:str|None=Header(default=None)):
+    from datetime import date,timedelta
+    from sandbox_reprice_adapter import SandboxRepriceJournal,SandboxRepriceProvider
+    from premium_reprice_executor import execute_reprice
+    identity=await _verified_identity(authorization)
+    if identity.get("developer") is not True:
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    row=await _billing_rpc("orb_retirement_checkout",{"p_owner":uid,"p_slot":"old","p_action":"read"})
+    if not row or row.get("checkout")!=SandboxRepriceProvider.checkout:
+        raise HTTPException(409,detail={"code":"DISPOSABLE_FIXTURE_REQUIRED"})
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            provider=SandboxRepriceProvider(client,ASAAS_API_KEY,row["checkout"])
+            contract,customer=await provider.resolve()
+            journal=SandboxRepriceJournal(_billing_rpc,uid,row["checkout"],contract,customer)
+            await journal.reserve()
+            # Isolated fixture: the pending invoice substitutes for a paid period
+            # solely in this test. No real receipt, entitlement or proration exists.
+            context={"operation":journal.operation,"owner":uid,"contract":contract,"customer":customer,
+                "current":"family","target":"duo","renewal":date.fromisoformat(provider.due),
+                "accepted":True,"receiptVerified":True,"chargeCents":0}
+            result=await execute_reprice(context,journal,provider,datetime.now(timezone(timedelta(hours=-3))).date())
+    except (httpx.HTTPError,ValueError,TypeError,KeyError,AttributeError,ArithmeticError):
+        raise HTTPException(409,detail={"code":"FIXTURE_REPRICE_REVIEW_REQUIRED"}) from None
+    return {"sandbox":True,"simulation":True,"executionEnabled":False,"futureCaptureVerified":False,**result}
+
 @router.get("/sandbox/asaas/retirement/status")
 async def sandbox_retirement_status(authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
