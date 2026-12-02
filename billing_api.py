@@ -2678,6 +2678,21 @@ async def _checkout_response_after_delivery(actor,intent_id,checkout_id,plan):
             raise HTTPException(409,detail={"code":"ASAAS_PILOT_WEBHOOK_PENDING"})
     return _production_checkout_response(actor,intent_id,checkout_id,plan)
 
+def _checkout_within_reuse_window(intent, now=None):
+    # Local age is only a conservative reuse boundary, NOT provider proof
+    # of expiry, cancellation or payment.
+    from datetime import timedelta
+    if not isinstance(intent,dict) or intent.get("state")!="created" or not _asaas_provider_id(intent.get("checkoutId")):
+        return False
+    try:
+        when=datetime.fromisoformat(intent["createdAt"].replace("Z","+00:00"))
+        if when.tzinfo is None or when.utcoffset() is None:
+            return False
+        age=(now if now is not None else datetime.now(timezone.utc))-when
+        return timedelta(0)<=age<timedelta(minutes=55)
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return False
+
 async def _create_production_checkout(identity,authorization,plan):
     if not _asaas_sales_enabled() and not _asaas_pilot_checkout_enabled(identity,plan):
         raise HTTPException(503,detail={"code":"ASAAS_SALES_DISABLED"})
@@ -2704,13 +2719,7 @@ async def _create_production_checkout(identity,authorization,plan):
             # Never blindly recreate an ambiguous checkout. A verified existing
             # checkout may be reused only while its original time window is open.
             checkout_id=_asaas_provider_id(reservation.get("checkoutId"))
-            try:
-                from datetime import timedelta
-                when=datetime.fromisoformat(reservation["createdAt"].replace("Z","+00:00"))
-                recent=when.tzinfo is not None and timedelta(0)<=datetime.now(timezone.utc)-when<timedelta(minutes=55)
-            except (ValueError,TypeError,KeyError,AttributeError):
-                recent=False
-            if reservation.get("state")=="created" and checkout_id and recent:
+            if checkout_id and _checkout_within_reuse_window(reservation):
                 return await _checkout_response_after_delivery(actor,intent_id,checkout_id,plan)
             raise HTTPException(409,detail={"code":"ASAAS_CHECKOUT_REVIEW_REQUIRED"})
         try:
@@ -2749,9 +2758,10 @@ async def asaas_checkout_status(authorization:str|None=Header(default=None)):
     intent=value["openIntent"]
     if intent is not None and not isinstance(intent,dict):
         raise HTTPException(503,detail={"code":"ASAAS_PREFLIGHT_UNAVAILABLE"})
+    recovery="none" if intent is None else ("within_window" if _checkout_within_reuse_window(intent) else "review_required")
     return {"userId":actor,"pendingCheckout":intent is not None,
         "existingPremium":value["hasMembership"] or value["hasCourtesy"],
-        "createsCheckout":False,"paymentVerified":False}
+        "createsCheckout":False,"paymentVerified":False,"recoveryState":recovery}
 
 @router.post("/premium/asaas/checkout")
 async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authorization:str|None=Header(default=None)):
