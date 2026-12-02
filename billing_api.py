@@ -1791,6 +1791,31 @@ async def premium_group_remove(body: GroupRemoveRequest, authorization: str | No
 async def premium_group_revoke(body: GroupRevokeRequest, authorization: str | None = Header(default=None)):
     return await _group_mutation(authorization,"revoke",{"p_invite":str(body.inviteId)})
 
+class PremiumNotificationsReadRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    ids: list[uuid.UUID]=Field(min_length=1,max_length=100)
+
+@router.get("/premium/group/notifications")
+async def premium_group_notifications(limit:int=Query(default=50,ge=1,le=100),authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    actor=str(uuid.UUID(identity["id"]))
+    value=await _billing_rpc("orb_premium_v2_notifications",{"p_actor":actor,"p_limit":limit})
+    if (not isinstance(value,dict) or not isinstance(value.get("items"),list)
+        or len(value["items"])>limit or type(value.get("unreadCount")) is not int or value["unreadCount"]<0):
+        raise HTTPException(503,detail={"code":"PREMIUM_NOTIFICATIONS_UNAVAILABLE"})
+    return {"userId":actor,"items":value["items"],"unreadCount":value["unreadCount"],
+        "managementEnabled":_group_mutations_enabled()}
+
+@router.post("/premium/group/notifications/read")
+async def premium_group_notifications_read(body:PremiumNotificationsReadRequest,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    actor=str(uuid.UUID(identity["id"]))
+    ids=list(dict.fromkeys(str(x) for x in body.ids))
+    value=await _billing_rpc("orb_premium_v2_notifications_read",{"p_actor":actor,"p_ids":ids})
+    if type(value) is not int or not 0<=value<=len(ids):
+        raise HTTPException(503,detail={"code":"PREMIUM_NOTIFICATIONS_UNAVAILABLE"})
+    return {"userId":actor,"updated":value}
+
 def _premium_payment_policy():
     # Target routing policy, NOT a production activation switch. Existing
     # checkout continues until the Asaas production integration is certified.
