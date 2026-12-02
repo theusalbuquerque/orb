@@ -1833,7 +1833,8 @@ async def premium_plan_change_quote(body:PremiumPlanChangeQuoteRequest,authoriza
     if identity.get("developer"):
         raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
     keep=None if body.retainedMemberIds is None else [str(x) for x in body.retainedMemberIds]
-    if keep is not None and len(set(keep))!=len(keep):
+    if keep is not None and (len(set(keep))!=len(keep) or actor in keep
+        or len(keep)>SANDBOX_TIERS[body.targetPlan]["seats"]-1):
         raise HTTPException(422,detail={"code":"INVALID_RETAINED_MEMBERS"})
     # The database derives the price, receipt, owner and membership itself.
     # Preparing a draft neither schedules a plan change nor charges the card.

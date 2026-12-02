@@ -35,6 +35,21 @@ class PlanChangeQuoteApi(unittest.TestCase):
             r=self.client.post(self.route,json={"targetPlan":"duo","prepare":True,"retainedMemberIds":[self.member]})
         self.assertEqual(r.status_code,200,r.text)
         self.assertEqual(rpc.call_args.args[1]["p_keep"],[self.member])
+    def test_retained_members_capacity_and_owner_checked_before_rpc(self):
+        other=str(uuid.uuid4())
+        for target,keep in (("individual",[self.member]),("duo",[self.member,other]),
+            ("duo",[self.actor]),("family",[self.member,self.member])):
+            with self.subTest(target=target,keep=keep),patch.object(b,"_verified_identity",AsyncMock(return_value=self.identity)),patch.object(b,"_billing_rpc",AsyncMock()) as rpc:
+                r=self.client.post(self.route,json={"targetPlan":target,"retainedMemberIds":keep})
+                self.assertEqual(r.status_code,422,r.text)
+                self.assertEqual(r.json()["detail"]["code"],"INVALID_RETAINED_MEMBERS")
+                rpc.assert_not_awaited()
+    def test_individual_explicit_empty_selection(self):
+        q={**self.quote,"fromTier":"family","toTier":"individual","chargeNowCents":0,"nextRenewalCents":697}
+        with patch.object(b,"_verified_identity",AsyncMock(return_value=self.identity)),patch.object(b,"_billing_rpc",AsyncMock(return_value=q)) as rpc:
+            r=self.client.post(self.route,json={"targetPlan":"individual","retainedMemberIds":[]})
+            self.assertEqual(r.status_code,200,r.text)
+            rpc.assert_awaited_once_with("orb_premium_v2_quote_change",{"p_actor":self.actor,"p_target":"individual","p_keep":[],"p_prepare":False})
     def test_no_client_price_or_owner(self):
         for payload in ({"targetPlan":"family","chargeNowCents":0},{"targetPlan":"family","actor":self.actor},{"targetPlan":"annual"}):
             self.assertEqual(self.client.post(self.route,json=payload).status_code,422)
