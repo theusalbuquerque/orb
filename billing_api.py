@@ -1703,6 +1703,7 @@ def _premium_payment_policy():
         "customerChoosesProvider": False,
         "customerChoosesPaymentMethod": True,
         "asaasProductionReady": False,
+        "asaasProductionCredentialsConfigured": _asaas_production_credentials() is not None,
         "cutoverActive": False,
         "currentNewSubscriptionProvider": "mercadopago",
         "sharedProductionEnabled": False,
@@ -1723,6 +1724,91 @@ def _premium_payment_policy():
              "productionEnabled": False, "sandboxEnabled": False}
         ]
     }
+
+# Production secrets are intentionally distinct from the current sandbox.
+# No checkout or money movement is performed by these readiness endpoints.
+ASAAS_PRODUCTION_URL = "https://api.asaas.com/v3"
+def _asaas_production_credentials():
+    key = os.getenv("ASAAS_PRODUCTION_API_KEY", "").strip()
+    token = os.getenv("ASAAS_PRODUCTION_WEBHOOK_TOKEN", "").strip()
+    if not key or not token or key == ASAAS_API_KEY or token == ASAAS_WEBHOOK_TOKEN or len(token)<32:
+        return None
+    return key, token
+
+async def _asaas_production_probe():
+    creds = _asaas_production_credentials()
+    if not creds:
+        raise HTTPException(503, detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            r = await client.get(ASAAS_PRODUCTION_URL+"/myAccount/status/",
+                headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+        if r.status_code != 200:
+            raise HTTPException(502,detail={"code":"ASAAS_PRODUCTION_API_REJECTED","providerStatus":r.status_code})
+        state=r.json().get("general")
+        return state if state in {"APPROVED","PENDING","AWAITING_APPROVAL","REJECTED"} else "UNKNOWN"
+    except (httpx.HTTPError,ValueError,AttributeError):
+        raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_PROBE_FAILED"}) from None
+
+@router.get("/premium/asaas/production-diagnostic")
+async def asaas_production_diagnostic(authorization: str | None = Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if not identity["developer"]:
+        raise HTTPException(403,detail={"code":"ASAAS_DIAGNOSTIC_OWNER_ONLY"})
+    return {"userId":identity["id"],"environment":"production",
+            "accountStatus":await _asaas_production_probe(),"salesEnabled":False}
+
+def _asaas_event_identifiers(body):
+    if not isinstance(body,dict):
+        raise HTTPException(400,detail={"code":"INVALID_ASAAS_EVENT"})
+    def ident(v,limit=200):
+        if not isinstance(v,str) or not v or len(v)>limit:
+            return None
+        if not all(c.isascii() and (c.isalnum() or c in "_-.") for c in v):
+            return None
+        return v
+    def obj(k):
+        v=body.get(k)
+        return v if isinstance(v,dict) else {}
+    checkout,payment,subscription=obj("checkout"),obj("payment"),obj("subscription")
+    event_id=ident(body.get("id"))
+    event_type=ident(body.get("event"),80)
+    if not event_id or not event_type:
+        raise HTTPException(400,detail={"code":"INVALID_ASAAS_EVENT"})
+    if not event_type.startswith(("CHECKOUT_","PAYMENT_","SUBSCRIPTION_")):
+        return None
+    return {"p_event_id":event_id,"p_event_type":event_type,
+            "p_checkout_ref":ident(checkout.get("externalReference") or subscription.get("externalReference") or payment.get("externalReference")),
+            "p_checkout_id":ident(checkout.get("id") or payment.get("checkoutSession")),
+            "p_subscription_id":ident(subscription.get("id") or payment.get("subscription")),
+            "p_payment_id":ident(payment.get("id"))}
+
+@router.post("/webhooks/asaas-production")
+async def asaas_production_webhook(request: Request, asaas_access_token: str | None = Header(default=None,alias="asaas-access-token")):
+    creds=_asaas_production_credentials()
+    if not creds:
+        raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
+    if not asaas_access_token or not hmac.compare_digest(asaas_access_token,creds[1]):
+        raise HTTPException(401,detail={"code":"INVALID_WEBHOOK_TOKEN"})
+    try:
+        body=await request.json()
+    except ValueError:
+        raise HTTPException(400,detail={"code":"INVALID_ASAAS_EVENT"}) from None
+    fields=_asaas_event_identifiers(body)
+    if fields is None:
+        return {"ok":True,"ignored":True}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            r=await client.post(SUPABASE_URL+"/rest/v1/rpc/orb_premium_v2_enqueue_asaas",
+                headers=_group_service_headers(),json=fields)
+        r.raise_for_status()
+        inserted=r.json()
+        if type(inserted) is not bool:
+            raise ValueError("invalid inbox response")
+        return {"ok":True,"duplicate":not inserted,"queued":True}
+    except (httpx.HTTPError,ValueError,TypeError):
+        # Return failure rather than acknowledging a lost event.
+        raise HTTPException(503,detail={"code":"ASAAS_EVENT_STORAGE_UNAVAILABLE"}) from None
 
 @router.get("/premium/payment-options")
 async def premium_payment_options():
