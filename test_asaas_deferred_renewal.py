@@ -187,6 +187,48 @@ class DeferredRenewalTests(unittest.TestCase):
         self.assertEqual(result[0]["nextDueDate"],"2027-02-15")
         self.assertNotIn("private",str(result))
         self.assertEqual(upstream.get.await_count,2)
+    def test_full_recurrence_evidence_and_switch_date_guard(self):
+        row={**self.row,"plan":"duo"}
+        pay={**self.payment,"id":"pay_1"}
+        sub={**self.sub,"nextDueDate":"2027-02-15"}
+        evidence=b._sandbox_renewal_assessment(row,[pay],sub,[pay])
+        self.assertTrue(evidence["pendingWithoutCaptureObserved"])
+        self.assertFalse(evidence["authorizationVerified"])
+        self.assertEqual(evidence["firstPaymentStatus"],"PENDING")
+        old={"plan":"individual","paymentStatus":"CONFIRMED","subscriptionStatus":"ACTIVE","nextDueDate":"2027-01-20"}
+        result=b._sandbox_switch_preflight(row,evidence,[old])
+        self.assertEqual(result["reason"],"BILLING_DATE_MISMATCH")
+        self.assertFalse(result["executionEnabled"])
+        self.assertTrue(result["oldRecurrencePreserved"])
+        aligned=b._sandbox_switch_preflight(row,evidence,[{**old,"nextDueDate":"2027-01-15"}])
+        self.assertTrue(aligned["alignedPaidPeriod"])
+        self.assertFalse(aligned["executionEnabled"])
+    def test_full_recurrence_rejects_hidden_capture_or_wrong_schedule(self):
+        row={**self.row,"plan":"duo"}
+        pay={**self.payment,"id":"pay_1"}
+        sub={**self.sub,"nextDueDate":"2027-02-15"}
+        for other in ({**pay,"paymentDate":"2027-01-01"},{**pay,"status":"CONFIRMED"},
+                      {**pay,"id":"pay_2","dueDate":"2027-01-01"},
+                      {**pay,"customer":"other"}):
+            with self.subTest(other=other):
+                result=b._sandbox_renewal_assessment(row,[pay],sub,[pay,other] if other["id"]!="pay_1" else [other])
+                self.assertFalse(result["pendingWithoutCaptureObserved"])
+        result=b._sandbox_renewal_assessment(row,[pay],{**sub,"nextDueDate":"2027-02-16"},[pay])
+        self.assertFalse(result["pendingWithoutCaptureObserved"])
+    def test_full_provider_read_only(self):
+        pay={**self.payment,"id":"pay_1"}
+        sub={**self.sub,"nextDueDate":"2027-02-15"}
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        upstream.get.side_effect=[
+            httpx.Response(200,json={"data":[pay],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments")),
+            httpx.Response(200,json=sub,request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/subscriptions/sub_1")),
+            httpx.Response(200,json={"data":[pay],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))]
+        with patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            evidence=asyncio.run(b._sandbox_read_deferred_evidence(self.row))
+        self.assertTrue(evidence["pendingWithoutCaptureObserved"])
+        self.assertEqual(upstream.get.call_args.kwargs["params"]["subscription"],"sub_1")
+        upstream.post.assert_not_awaited()
+        upstream.delete.assert_not_awaited()
     def test_owner_and_environment_required(self):
         with patch.object(b,"_verified_identity",AsyncMock(return_value={**self.owner,"developer":False})):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,403)

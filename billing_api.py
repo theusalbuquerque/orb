@@ -3354,6 +3354,124 @@ def _sandbox_deferred_evidence(row,payments,subscription):
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return {"evidence":"provider_mismatch_review","prematureCharge":None,"recurrenceObserved":False}
 
+def _sandbox_renewal_assessment(row,payments,subscription,all_payments):
+    """Read-only evidence: pending first charge is not a guaranteed future capture."""
+    from datetime import date
+    from decimal import Decimal
+    import calendar
+    base=_sandbox_deferred_evidence(row,payments,subscription)
+    result={**base,"firstPaymentStatus":None,"nextDueDate":None,
+        "pendingWithoutCaptureObserved":False,"authorizationVerified":False}
+    if base["evidence"]!="future_recurrence_observed":
+        return result
+    try:
+        first=date.fromisoformat(row["first_due"])
+        sid=subscription["id"]
+        customer=subscription["customer"]
+        next_month=first.month%12+1
+        next_year=first.year+int(first.month==12)
+        expected_next=date(next_year,next_month,min(first.day,calendar.monthrange(next_year,next_month)[1]))
+        next_due=date.fromisoformat(subscription["nextDueDate"])
+        result["nextDueDate"]=next_due.isoformat()
+        if next_due!=expected_next:
+            return {**result,"evidence":"provider_mismatch_review"}
+        linked=[p for p in payments if p.get("dueDate")==first.isoformat()]
+        if len(linked)!=1 or not _asaas_provider_id(linked[0].get("id")):
+            return {**result,"evidence":"provider_mismatch_review"}
+        pid=linked[0]["id"]
+        if not all_payments or len({p.get("id") for p in all_payments})!=len(all_payments):
+            return {**result,"evidence":"provider_mismatch_review"}
+        matched=[p for p in all_payments if p.get("id")==pid]
+        if len(matched)!=1 or matched[0].get("status")!=linked[0].get("status") or matched[0].get("dueDate")!=first.isoformat():
+            return {**result,"evidence":"provider_mismatch_review"}
+        for pay in all_payments:
+            if (pay.get("subscription")!=sid or pay.get("customer")!=customer
+                or pay.get("billingType")!="CREDIT_CARD" or pay.get("deleted") is True
+                or Decimal(str(pay["value"]))*100!=row["amount_cents"]):
+                return {**result,"evidence":"provider_mismatch_review"}
+            due=date.fromisoformat(pay["dueDate"])
+            if due<first or pay.get("status")!="PENDING" or any(pay.get(k) for k in
+                ("paymentDate","confirmedDate","clientPaymentDate","creditDate","transactionReceiptUrl")):
+                return {**result,"evidence":"premature_charge_or_authorization_review",
+                    "prematureCharge":None}
+        result["firstPaymentStatus"]="PENDING"
+        result["pendingWithoutCaptureObserved"]=True
+        return result
+    except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):
+        return {**result,"evidence":"provider_mismatch_review"}
+
+async def _sandbox_read_deferred_evidence(item):
+    cid=_asaas_provider_id(item["checkout_id"])
+    if not cid:
+        return {"evidence":"checkout_creation_review","authorizationVerified":False}
+    headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"}
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        payments=await _sandbox_list_records(client,"payments",{"checkoutSession":cid})
+        if not payments:
+            return {**_sandbox_deferred_evidence(item,[],{}),"authorizationVerified":False}
+        ids={_asaas_provider_id(p.get("subscription")) for p in payments}
+        if len(ids)!=1 or None in ids:
+            raise ValueError("multiple or missing subscriptions")
+        sid=ids.pop()
+        r=await client.get(ASAAS_SANDBOX_URL+"/subscriptions/"+sid,headers=headers)
+        r.raise_for_status()
+        sub=r.json()
+        if not isinstance(sub,dict) or sub.get("id")!=sid:
+            raise ValueError("wrong subscription")
+        all_payments=await _sandbox_list_records(client,"payments",{"subscription":sid})
+        return _sandbox_renewal_assessment(item,payments,sub,all_payments)
+
+def _sandbox_switch_preflight(item,evidence,conventional):
+    # Test fixtures are not necessarily a coherent migration pair. A
+    # replacement must begin exactly at the paid-through date, not merely
+    # have a future first charge.
+    from datetime import date
+    paid=[r for r in conventional if r.get("paymentStatus") in ("CONFIRMED","RECEIVED")
+        and r.get("subscriptionStatus")=="ACTIVE" and r.get("nextDueDate")
+        and r.get("plan")!=item["plan"]]
+    result={"executionEnabled":False,"oldRecurrencePreserved":True,
+        "newPendingObserved":evidence.get("pendingWithoutCaptureObserved") is True,
+        "alignedPaidPeriod":False,"reason":"OLD_CONTRACT_NOT_VERIFIED"}
+    if not result["newPendingObserved"]:
+        return {**result,"reason":"NEW_RECURRENCE_NOT_VERIFIED"}
+    if len(paid)!=1:
+        return result
+    old=paid[0]
+    # nextDueDate is provider scheduling evidence, not proof of paid-through
+    # period; actual production switch also needs the applied receipt.
+    result["oldNextDueDate"]=old["nextDueDate"]
+    result["newFirstDueDate"]=item["first_due"]
+    if old["nextDueDate"]!=item["first_due"]:
+        return {**result,"reason":"BILLING_DATE_MISMATCH"}
+    return {**result,"alignedPaidPeriod":True,"reason":"RECEIPT_AND_AUTHORIZATION_REVIEW_REQUIRED"}
+
+def _sandbox_log_evidence(item,evidence,preflight):
+    _billing_logger.info("Asaas sandbox recurrence evidence plan=%s cents=%s firstDue=%s result=%s paymentStatus=%s nextDue=%s pendingWithoutCapture=%s switchReview=%s oldNextDue=%s",
+        item["plan"],item["amount_cents"],item["first_due"],evidence.get("evidence"),
+        evidence.get("firstPaymentStatus"),evidence.get("nextDueDate"),
+        evidence.get("pendingWithoutCaptureObserved",False),preflight["reason"],preflight.get("oldNextDueDate"))
+
+@router.on_event("startup")
+async def _sandbox_completed_recurrence_probe():
+    # One read-only audit of the latest completed sandbox test on deploy.
+    # No card/customer identifiers or raw provider bodies in logs.
+    if not _asaas_sandbox_ready(): return
+    try:
+        with _sandbox_db() as conn:
+            _sandbox_deferred_table(conn)
+            item=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE state='review' AND checkout_id IS NOT NULL ORDER BY created_at DESC LIMIT 1").fetchone()
+        if item is None:
+            _billing_logger.info("Asaas sandbox recurrence audit no completed local test")
+            return
+        evidence=await _sandbox_read_deferred_evidence(item)
+        conventional=await _sandbox_conventional_evidence(item["user_id"])
+        for entry in conventional:
+            _billing_logger.info("Asaas sandbox conventional evidence plan=%s cents=%s payment=%s recurrence=%s due=%s next=%s",
+                entry["plan"],entry["amountCents"],entry["paymentStatus"],entry["subscriptionStatus"],entry["dueDate"],entry["nextDueDate"])
+        _sandbox_log_evidence(item,evidence,_sandbox_switch_preflight(item,evidence,conventional))
+    except Exception as exc:
+        _billing_logger.warning("Asaas sandbox recurrence audit unavailable type=%s",type(exc).__name__)
+
 @router.get("/sandbox/asaas/deferred-renewal/status")
 async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID|None=None,authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
@@ -3383,31 +3501,14 @@ async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID|None=None,autho
     result["conventionalEvidence"]=conventional
     if not cid:
         return {**result,"evidence":"checkout_creation_review","authorizationVerified":False}
-    headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"}
     try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-            r=await client.get(ASAAS_SANDBOX_URL+"/payments",headers=headers,params={"checkoutSession":cid,"limit":100})
-            r.raise_for_status()
-            data=r.json()
-            payments=data.get("data")
-            if (not isinstance(payments,list) or data.get("hasMore") is not False
-                or any(not isinstance(p,dict) for p in payments)):
-                raise ValueError("incomplete payment list")
-            subscription={}
-            if payments:
-                ids={_asaas_provider_id(p.get("subscription")) for p in payments}
-                if len(ids)!=1 or None in ids: raise ValueError("multiple or missing subscriptions")
-                sid=ids.pop()
-                r=await client.get(ASAAS_SANDBOX_URL+"/subscriptions/"+sid,headers=headers)
-                r.raise_for_status()
-                subscription=r.json()
-                if not isinstance(subscription,dict) or subscription.get("id")!=sid: raise ValueError("wrong subscription")
-        evidence=_sandbox_deferred_evidence(item,payments,subscription)
+        evidence=await _sandbox_read_deferred_evidence(item)
     except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError):
         raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_DEFERRED_STATUS_UNAVAILABLE"}) from None
-    # Observed recurrence is evidence for sandbox review, not a verified
-    # authorization to cancel an existing live contract.
-    return {**result,**evidence,"authorizationVerified":False}
+    preflight=_sandbox_switch_preflight(item,evidence,conventional)
+    _sandbox_log_evidence(item,evidence,preflight)
+    return {**result,**evidence,"switchPreflight":preflight,"authorizationVerified":False}
+
 
 @router.get("/sandbox/asaas/status")
 async def asaas_sandbox_status(checkout_ref: str = Query(..., min_length=36, max_length=36), authorization: str | None = Header(default=None)):
