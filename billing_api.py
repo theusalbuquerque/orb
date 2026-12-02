@@ -2299,9 +2299,8 @@ def _asaas_checkout_payload(intent_id,tier):
         "minutesToExpire":60,"externalReference":intent_id,
         "callback":{k:PUBLIC_BASE_URL+"/api/billing/return/asaas-production?result="+v for k,v in
             (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
-        "items":[{"name":"Orb Premium "+plan["name"],"description":str(plan["seats"])+" conta(s) - mensal",
-            "quantity":1,"value":plan["cents"]/100}],
-        "subscription":{"cycle":"MONTHLY","nextDueDate":datetime.now(timezone(timedelta(hours=-3))).strftime("%Y-%m-%d %H:%M:%S")}}
+         "items":[_asaas_checkout_item("Orb Premium "+plan["name"],str(plan["seats"])+" conta(s) - mensal",plan["cents"])],
+        "subscription":{"cycle":"MONTHLY","nextDueDate":datetime.now(timezone(timedelta(hours=-3))).date().isoformat()}}
 
 def _production_checkout_response(actor,intent_id,checkout_id,plan):
     tier=_sandbox_tier(plan)
@@ -3078,6 +3077,7 @@ async def asaas_sandbox_checkout(body: SandboxCheckoutRequest, authorization: st
     tier = _sandbox_tier(plan)
     amount = tier["cents"] / 100
     import time
+    from datetime import timedelta
     async with _sandbox_lock:
         with _sandbox_db() as conn:
             conn.execute("UPDATE sandbox_checkout SET status='expired' WHERE user_id=? AND status IN ('pending','creating') AND created_at < ?", (uid,time.time()-3600))
@@ -3096,9 +3096,9 @@ async def asaas_sandbox_checkout(body: SandboxCheckoutRequest, authorization: st
             "minutesToExpire": 60, "externalReference": ref,
             "callback": {k: PUBLIC_BASE_URL + "/api/billing/return/asaas-sandbox?result=" + v for k,v in
                          (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
-            "items": [{"name": "Orb Premium " + tier["name"] + " - SANDBOX", "description": "Test only - " + str(tier["seats"]) + " account(s); no real Premium", "quantity": 1, "value": amount}],
+             "items": [_asaas_checkout_item("Orb "+tier["name"]+" - Sandbox","Teste sem Premium real",tier["cents"])],
             "subscription": {"cycle": "MONTHLY",
-                             "nextDueDate": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")},
+                             "nextDueDate": datetime.now(timezone(timedelta(hours=-3))).date().isoformat()},
         }
         try:
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
@@ -3158,7 +3158,11 @@ def _sandbox_checkout_error_summary(response):
             "end_date":("enddate","data final","end date"),
             "callback":("callback","url"),"amount":("valor","amount","value"),
             "recurrence":("recorr","recurrent","subscription","assinatura"),
-            "authentication":("api key","access_token","autentica")}.items():
+             "authentication":("api key","access_token","autentica"),
+            "item_name":("nome","name","caracter","character"),
+            "image":("imagebase64","imagem","image","base64"),
+            "items":("items","itens","item"),
+            "date_format":("formato","format","yyyy","yyyy-mm-dd")}.items():
             if any(pattern in desc for pattern in patterns): fields.add(field)
     return {"providerStatus":response.status_code,"providerCodes":sorted(set(codes)),"fields":sorted(fields)}
 
@@ -3229,16 +3233,23 @@ async def _sandbox_conventional_evidence(uid):
                 if result not in results: results.append(result)
     return results
 
+def _asaas_checkout_item(name,description,cents):
+    import base64
+    if not isinstance(name,str) or not 1<=len(name)<=30 or len(description)>150:
+        raise ValueError("Asaas checkout item text outside API schema")
+    image=Path(__file__).with_name("orb_checkout_icon.png").read_bytes()
+    return {"name":name,"description":description,"quantity":1,"value":cents/100,
+        "imageBase64":base64.b64encode(image).decode("ascii")}
+
 def _sandbox_deferred_payload(ref, plan, first_due):
     tier=_sandbox_tier(plan)
     return {"billingTypes":["CREDIT_CARD"],"chargeTypes":["RECURRENT"],
         "minutesToExpire":60,"externalReference":ref,
         "callback":{k:PUBLIC_BASE_URL+"/api/billing/return/asaas-sandbox?result="+v for k,v in
             (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
-        "items":[{"name":"Orb Premium "+tier["name"]+" - SANDBOX FUTURE RENEWAL",
-            "description":"Teste sem acesso Premium real; primeira recorrencia futura",
-            "quantity":1,"value":tier["cents"]/100}],
-        "subscription":{"cycle":"MONTHLY","nextDueDate":first_due+" 00:00:00"}}
+         "items":[_asaas_checkout_item("Orb "+tier["name"]+" - Sandbox",
+            "Teste de recorrencia futura; sem Premium real",tier["cents"])],
+        "subscription":{"cycle":"MONTHLY","nextDueDate":first_due}}
 
 def _sandbox_deferred_response(row):
     cid=row["checkout_id"]

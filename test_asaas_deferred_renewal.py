@@ -24,8 +24,23 @@ class DeferredRenewalTests(unittest.TestCase):
         for tier,cents in (("individual",697),("duo",1197),("family",2897)):
             payload=b._sandbox_deferred_payload("ref",tier,"2027-01-15")
             self.assertEqual(payload["chargeTypes"],["RECURRENT"])
-            self.assertEqual(payload["subscription"]["nextDueDate"],"2027-01-15 00:00:00")
+            self.assertEqual(payload["subscription"]["nextDueDate"],"2027-01-15")
+            import base64
+            item=payload["items"][0]
+            self.assertLessEqual(len(item["name"]),30)
+            self.assertLessEqual(len(item["description"]),150)
+            self.assertTrue(base64.b64decode(item["imageBase64"],validate=True).startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertEqual(round(payload["items"][0]["value"]*100),cents)
+    def test_production_payload_schema(self):
+        import base64
+        from datetime import date
+        for plan in ("individual","duo","family"):
+            payload=b._asaas_checkout_payload(str(uuid.uuid4()),plan)
+            self.assertEqual(date.fromisoformat(payload["subscription"]["nextDueDate"]).isoformat(),payload["subscription"]["nextDueDate"])
+            item=payload["items"][0]
+            self.assertLessEqual(len(item["name"]),30)
+            self.assertTrue(base64.b64decode(item["imageBase64"],validate=True).startswith(b"\x89PNG"))
+        self.assertFalse(b._asaas_sales_enabled())
     def test_future_evidence(self):
         r=b._sandbox_deferred_evidence(self.row,[self.payment],self.sub)
         self.assertEqual(r["evidence"],"future_recurrence_observed")
