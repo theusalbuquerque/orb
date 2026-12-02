@@ -2995,6 +2995,11 @@ def _orb_mp_failure(response: httpx.Response) -> HTTPException:
 
 @router.post("/checkout/mercadopago")
 async def create_mercado_pago_checkout(body: CheckoutRequest, checkout_ref: str | None = None):
+    # Both the old public endpoint and the authenticated compatibility route
+    # must stop selling Mercado Pago contracts when the Asaas cutover is active.
+    # Existing renewals, webhooks and cancellation are unaffected.
+    if _asaas_sales_enabled():
+        raise HTTPException(409,detail={"code":"USE_ASAAS_CHECKOUT"})
     if body.plan != "monthly":
         raise HTTPException(409, detail={"code": "BILLING_PLAN_RETIRED"})
     if not MP_ACCESS_TOKEN:
