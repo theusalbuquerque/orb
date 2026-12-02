@@ -2399,7 +2399,12 @@ async def providers():
                  "price": tier["cents"] / 100, "interval": "MONTHLY"}
                 for key, tier in SANDBOX_TIERS.items()
             ],
-            "sharedProductionEnabled": False,
+            "productionTiers": [
+                {"id": key, "name": tier["name"], "seats": tier["seats"],
+                 "price": tier["cents"] / 100, "interval": "MONTHLY"}
+                for key, tier in SANDBOX_TIERS.items()
+            ],
+            "sharedProductionEnabled": _asaas_sales_enabled() and _shared_entitlements_enabled(),
         },
         "paymentPolicy": _premium_payment_policy(),
         "runtime": {
