@@ -241,6 +241,26 @@ class DeferredRenewalTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as error:
                 asyncio.run(b._sandbox_recovery_candidate())
             self.assertEqual(error.exception.status_code,409)
+    def test_due_date_fallback_requires_exact_checkout_match(self):
+        pay={**self.payment,"id":"pay_1"}
+        sub={**self.sub,"nextDueDate":"2027-02-15"}
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        def response(data):
+            return httpx.Response(200,json=data,request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))
+        upstream.get.side_effect=[
+            response({"data":[],"hasMore":False}),
+            response({"data":[{**pay,"checkoutSession":"other","id":"pay_other"},pay],"hasMore":False}),
+            response(sub),response({"data":[pay],"hasMore":False})]
+        with patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            evidence=asyncio.run(b._sandbox_read_deferred_evidence(self.row))
+        self.assertTrue(evidence["pendingWithoutCaptureObserved"])
+        self.assertEqual(upstream.get.call_args_list[1].kwargs["params"]["dueDate[ge]"],self.row["first_due"])
+        upstream.get.side_effect=[response({"data":[],"hasMore":False}),
+            response({"data":[{**pay,"checkoutSession":"other"}],"hasMore":False})]
+        with patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            evidence=asyncio.run(b._sandbox_read_deferred_evidence(self.row))
+        self.assertEqual(evidence["evidence"],"awaiting_provider_records")
+        self.assertFalse(evidence["authorizationVerified"])
     def test_owner_and_environment_required(self):
         with patch.object(b,"_verified_identity",AsyncMock(return_value={**self.owner,"developer":False})):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,403)

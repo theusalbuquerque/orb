@@ -3465,6 +3465,16 @@ async def _sandbox_read_deferred_evidence(item):
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         payments=await _sandbox_list_records(client,"payments",{"checkoutSession":cid})
         if not payments:
+            # Some sandbox recurring charges are visible by due date before
+            # the checkout-session filter indexes them. Never match by amount
+            # or date alone: require the exact same provider checkout ID.
+            first_due=item["first_due"]
+            candidates=await _sandbox_list_records(client,"payments",{
+                "billingType":"CREDIT_CARD","dueDate[ge]":first_due,"dueDate[le]":first_due})
+            payments=[p for p in candidates if p.get("checkoutSession")==cid]
+            if payments:
+                logging.getLogger("uvicorn.error").info("Asaas sandbox recurrence recovered by exact checkout match in due-date listing")
+        if not payments:
             return {**_sandbox_deferred_evidence(item,[],{}),"authorizationVerified":False}
         ids={_asaas_provider_id(p.get("subscription")) for p in payments}
         if len(ids)!=1 or None in ids:
@@ -3476,7 +3486,13 @@ async def _sandbox_read_deferred_evidence(item):
         if not isinstance(sub,dict) or sub.get("id")!=sid:
             raise ValueError("wrong subscription")
         all_payments=await _sandbox_list_records(client,"payments",{"subscription":sid})
-        return _sandbox_renewal_assessment(item,payments,sub,all_payments)
+        if not all_payments:
+            all_payments=await _sandbox_list_records(client,"subscriptions/"+sid+"/payments",{})
+        assessment=_sandbox_renewal_assessment(item,payments,sub,all_payments)
+        logging.getLogger("uvicorn.error").info("Asaas sandbox recurrence API assessment=%s linkedCount=%s subscriptionCount=%s pending=%s firstStatus=%s nextDue=%s",
+            assessment["evidence"],len(payments),len(all_payments),assessment.get("pendingWithoutCaptureObserved",False),
+            assessment.get("firstPaymentStatus"),assessment.get("nextDueDate"))
+        return assessment
 
 def _sandbox_switch_preflight(item,evidence,conventional):
     # Test fixtures are not necessarily a coherent migration pair. A
