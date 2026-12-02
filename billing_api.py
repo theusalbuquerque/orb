@@ -2197,8 +2197,21 @@ async def _reconcile_verified_asaas_payment(event_id):
     if not isinstance(intent,dict):
         raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_LINKED"})
     subscription=await _asaas_verified_object("subscriptions",sid)
-    fields=_verified_receipt_fields(payment,subscription,intent)
-    result=await _billing_rpc("orb_premium_v2_reconcile_event",{"p_event_id":event_id,**fields})
+    # Existing recurring contracts resolve the price for this billing period.
+    # Never trust the current provider price alone as proof of a plan change.
+    terms=None
+    if intent.get("subscriptionId"):
+        from premium_reprice_renewal import inspect_renewal_terms
+        try:
+            terms=await inspect_renewal_terms(_billing_rpc,payment,subscription,intent)
+        except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):
+            raise HTTPException(409,detail={"code":"REPRICE_RENEWAL_REVIEW_REQUIRED"}) from None
+    if terms and terms["source"]=="verified_change":
+        fields=_verified_receipt_fields(payment,subscription,{**intent,"amountCents":terms["amountCents"]})
+        result=await _billing_rpc("orb_reprice_record_event",{"p_event_id":event_id,**fields,"p_terms_id":terms["termsId"]})
+    else:
+        fields=_verified_receipt_fields(payment,subscription,intent)
+        result=await _billing_rpc("orb_premium_v2_reconcile_event",{"p_event_id":event_id,**fields})
     if not isinstance(result,dict) or result.get("entitlementGranted") is not False:
         raise HTTPException(503,detail={"code":"ASAAS_RECONCILIATION_INVALID_RESPONSE"})
     return result
