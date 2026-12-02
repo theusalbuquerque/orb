@@ -1682,7 +1682,8 @@ async def _group_candidate_eligible(identity):
         raise HTTPException(409,detail={"code":"RECIPIENT_UNAVAILABLE"})
     snapshot=await _billing_rpc("orb_premium_v2_checkout_preflight",{"p_actor":actor})
     if (not isinstance(snapshot,dict) or type(snapshot.get("hasMembership")) is not bool
-        or type(snapshot.get("hasCourtesy")) is not bool or not isinstance(snapshot.get("legacyLinks"),list)):
+        or type(snapshot.get("hasCourtesy")) is not bool or not isinstance(snapshot.get("legacyLinks"),list)
+        or "openIntent" not in snapshot):
         raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
     if snapshot["hasMembership"] or snapshot["hasCourtesy"] or snapshot.get("openIntent") is not None:
         raise HTTPException(409,detail={"code":"RECIPIENT_UNAVAILABLE"})
@@ -1764,8 +1765,10 @@ async def _group_mutation(authorization, function, fields):
             try:
                 error = result.json()
                 code = error.get("message")
-            except ValueError:
+            except (ValueError,AttributeError,TypeError):
                 code = None
+            if not isinstance(code,str):
+                code=None
             if code in {"NOT_OWNER","INVITE_NOT_FOUND"}:
                 raise HTTPException(403,detail={"code":code})
             if code in {"PLAN_FULL","RECIPIENT_UNAVAILABLE","INVALID_RECIPIENT",
@@ -2083,14 +2086,19 @@ async def _asaas_production_webhook_configuration():
         if r.status_code != 200:
             return {"status":"api_rejected","http":r.status_code}
         data = r.json()
-        matches = [item for item in data.get("data",[]) if isinstance(item,dict)
-                   and item.get("url")==expected]
+        if not isinstance(data,dict) or not isinstance(data.get("data"),list):
+            return {"status":"invalid_listing"}
+        if data.get("hasMore") is not False:
+            return {"status":"incomplete_listing"}
+        if not all(isinstance(item,dict) for item in data["data"]):
+            return {"status":"invalid_listing"}
+        matches = [item for item in data["data"] if item.get("url")==expected]
         if not matches:
             return {"status":"not_found_on_page","hasMore":data.get("hasMore") is True}
         hook = matches[0]
         token = hook.get("authToken")
-        token_match = (hmac.compare_digest(token,creds[1]) if isinstance(token,str)
-                       and token and "*" not in token else None)
+        token_match = (hmac.compare_digest(token.encode("utf-8"),creds[1].encode("utf-8"))
+                       if isinstance(token,str) and token and "*" not in token else None)
         events = hook.get("events")
         missing = sorted(required-set(events)) if isinstance(events,list) and all(isinstance(x,str) for x in events) else None
         return {"status":"found","matches":len(matches),"enabled":hook.get("enabled") is True,
@@ -2118,7 +2126,7 @@ async def _repair_production_webhook():
             r.raise_for_status()
             data=r.json()
             hooks=data.get("data")
-            if not isinstance(hooks,list) or data.get("hasMore") is True:
+            if not isinstance(hooks,list) or data.get("hasMore") is not False or not all(isinstance(h,dict) for h in hooks):
                 return "incomplete_listing"
             matches=[h for h in hooks if isinstance(h,dict) and h.get("url")==expected]
             if len(matches)!=1:
@@ -2183,8 +2191,13 @@ async def asaas_production_diagnostic(authorization: str | None = Header(default
     identity=await _verified_identity(authorization)
     if not identity["developer"]:
         raise HTTPException(403,detail={"code":"ASAAS_DIAGNOSTIC_OWNER_ONLY"})
+    account,hook=await asyncio.gather(_asaas_production_probe(),_asaas_production_webhook_configuration())
+    ready=_pilot_webhook_ready(hook)
     return {"userId":identity["id"],"environment":"production",
-            "accountStatus":await _asaas_production_probe(),"salesEnabled":False}
+            "accountStatus":account,"salesEnabled":_asaas_sales_enabled(),
+            "webhook":hook,"pilotWebhookReady":ready,
+            "pilotPreflightReady":account=="APPROVED" and ready,
+            "checkoutDeliveryRequired":True}
 
 def _asaas_event_identifiers(body):
     if not isinstance(body,dict):
@@ -2218,7 +2231,7 @@ async def asaas_production_webhook(request: Request, asaas_access_token: str | N
     creds=_asaas_production_credentials()
     if not creds:
         raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
-    if not asaas_access_token or not hmac.compare_digest(asaas_access_token,creds[1]):
+    if not asaas_access_token or not hmac.compare_digest(asaas_access_token.encode("utf-8"),creds[1].encode("utf-8")):
         raise HTTPException(401,detail={"code":"INVALID_WEBHOOK_TOKEN"})
     try:
         body=await request.json()
@@ -2356,6 +2369,9 @@ async def _reconcile_verified_asaas_payment(event_id):
         raise HTTPException(409,detail={"code":"ASAAS_EVENT_NOT_SETTLEMENT"})
     payment=await _asaas_verified_object("payments",event.get("paymentId"))
     sid=_asaas_provider_id(payment.get("subscription"))
+    if (event.get("subscriptionId") is not None and event.get("subscriptionId")!=sid
+        or event.get("checkoutId") is not None and event.get("checkoutId")!=_asaas_provider_id(payment.get("checkoutSession"))):
+        raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_LINK_REVIEW"})
     if not sid:
         return await _reconcile_reprice_proration_event(event_id,payment)
     intent=await _billing_rpc("orb_premium_v2_match_payment",{"p_environment":"production",
@@ -2627,12 +2643,15 @@ async def _require_pilot_readiness():
     if await _asaas_production_probe()!="APPROVED":
         raise HTTPException(503,detail={"code":"ASAAS_PILOT_ACCOUNT_NOT_APPROVED"})
     hook=await _asaas_production_webhook_configuration()
-    if not (isinstance(hook,dict) and hook.get("status")=="found"
-        and hook.get("matches")==1 and hook.get("enabled") is True
+    if not _pilot_webhook_ready(hook):
+        raise HTTPException(503,detail={"code":"ASAAS_PILOT_WEBHOOK_REVIEW_REQUIRED"})
+
+def _pilot_webhook_ready(hook):
+    return (isinstance(hook,dict) and hook.get("status")=="found"
+        and type(hook.get("matches")) is int and hook["matches"]==1 and hook.get("enabled") is True
         and hook.get("interrupted") is False and "tokenMatches" in hook
         and (hook["tokenMatches"] is True or hook["tokenMatches"] is None)
-        and hook.get("missingEvents")==[]):
-        raise HTTPException(503,detail={"code":"ASAAS_PILOT_WEBHOOK_REVIEW_REQUIRED"})
+        and hook.get("missingEvents")==[])
 
 async def _checkout_response_after_delivery(actor,intent_id,checkout_id,plan):
     if not _asaas_sales_enabled():
