@@ -3373,6 +3373,37 @@ async def _sandbox_create_durable_checkout(uid,kind,row,payload):
             return current
         raise
 
+@router.post("/sandbox/asaas/retirement/checkout/{slot}")
+async def sandbox_retirement_checkout(slot:str,authorization:str|None=Header(default=None)):
+    from datetime import timedelta
+    identity=await _verified_identity(authorization)
+    if identity.get("developer") is not True:
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if slot not in ("old","new"):
+        raise HTTPException(400,detail={"code":"INVALID_SLOT"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    args={"p_owner":uid,"p_slot":slot}
+    row=await _billing_rpc("orb_retirement_checkout",{**args,"p_action":"reserve"})
+    ref=str(uuid.UUID(row["ref"]))
+    cid=row.get("checkout")
+    if row.get("reserved") is True:
+        due=(datetime.now(timezone.utc).date()+timedelta(days=14)).isoformat()
+        payload=_sandbox_deferred_payload("orb-retirement-fixture-"+ref,"duo" if slot=="old" else "family",due)
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                r=await client.post(ASAAS_SANDBOX_URL+"/checkouts",json=payload,headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0"})
+                r.raise_for_status()
+                cid=_asaas_provider_id(r.json().get("id"))
+                if not cid: raise ValueError("missing checkout")
+        except (httpx.HTTPError,ValueError,TypeError,AttributeError):
+            raise HTTPException(503,detail={"code":"FIXTURE_CHECKOUT_REVIEW_REQUIRED"}) from None
+        await _billing_rpc("orb_retirement_checkout",{**args,"p_action":"bind","p_ref":ref,"p_checkout":cid})
+    if not cid:
+        raise HTTPException(409,detail={"code":"FIXTURE_CHECKOUT_REVIEW_REQUIRED"})
+    return {"sandbox":True,"slot":slot,"checkoutUrl":"https://sandbox.asaas.com/checkoutSession/show?id="+quote(cid,safe=""),"executionEnabled":False,"entitlementGranted":False}
+
 @router.get("/sandbox/asaas/retirement/readiness")
 async def sandbox_retirement_readiness(authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
