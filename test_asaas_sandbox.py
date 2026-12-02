@@ -50,7 +50,7 @@ class SandboxIsolation(unittest.TestCase):
         client.__aenter__.return_value=client
         client.post.side_effect=[httpx.Response(200,json={"id":"sandbox-"+tier}) for tier in ("individual","duo","family")]
         with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=client):
-            for tier,seats,price in (("individual",1,6.97),("duo",2,11.97),("family",7,43.97)):
+            for tier,seats,price in (("individual",1,6.97),("duo",2,11.97),("family",7,28.97)):
                 r=self.client.post("/api/billing/sandbox/asaas/checkout",json={"plan":tier})
                 self.assertEqual(r.status_code,200,r.text)
                 self.assertEqual(r.json()["amount"],price)

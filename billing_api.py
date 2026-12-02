@@ -425,7 +425,7 @@ class SubscriptionCheckoutRequest(BaseModel):
 SANDBOX_TIERS = {
     "individual": {"name": "Individual", "seats": 1, "cents": 697},
     "duo": {"name": "Duo", "seats": 2, "cents": 1197},
-    "family": {"name": "Familia", "seats": 7, "cents": 4397},
+    "family": {"name": "Familia", "seats": 7, "cents": 2897},
 }
 
 class SandboxCheckoutRequest(BaseModel):
@@ -588,6 +588,18 @@ def _subscription_state(
         state["premiumSource"] = "courtesy"
         state["premiumPlan"] = courtesy.get("plan")
         state["premiumExpiresAt"] = courtesy.get("expiresAt")
+    # Additive compatibility projection only. Existing clients still see
+    # premiumPlan and all historic billing fields exactly as before.
+    if is_premium:
+        state["planTier"] = "individual"
+        state["planSeats"] = 1
+        state["planRole"] = "owner"
+        if active is not None and active["provider"] == "mercadopago":
+            state["contractedAmount"] = active["amount"]
+            state["contractedInterval"] = active["plan"]
+        else:
+            state["contractedAmount"] = 0.0
+            state["contractedInterval"] = None
     return state
 
 
@@ -2101,6 +2113,8 @@ async def asaas_sandbox_checkout(body: SandboxCheckoutRequest, authorization: st
                 if pending["status"] == "creating":
                     logger.info("Asaas sandbox checkout pending reservation")
                     raise HTTPException(409, detail={"code": "ASAAS_SANDBOX_PENDING"})
+                if round(float(pending["amount"]) * 100) != tier["cents"]:
+                    raise HTTPException(409, detail={"code": "ASAAS_SANDBOX_OLD_PRICE_PENDING"})
                 return _sandbox_response(pending, uid)
             ref = str(uuid.uuid4())
             conn.execute("INSERT INTO sandbox_checkout(ref,user_id,plan,amount,status,created_at) VALUES(?,?,?,?,?,?)", (ref,uid,plan,amount,"creating",time.time()))
