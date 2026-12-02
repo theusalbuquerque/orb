@@ -3373,6 +3373,26 @@ async def _sandbox_create_durable_checkout(uid,kind,row,payload):
             return current
         raise
 
+@router.get("/sandbox/asaas/retirement/readiness")
+async def sandbox_retirement_readiness(authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if identity.get("developer") is not True:
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            r=await client.get(ASAAS_SANDBOX_URL+"/subscriptions",params={"limit":1},
+                headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+            r.raise_for_status()
+            if not isinstance(r.json().get("data"),list):
+                raise ValueError("invalid provider response")
+    except (httpx.HTTPError,ValueError,AttributeError,TypeError):
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_RETIREMENT_PROBE_FAILED"}) from None
+    return {"sandbox":True,"providerReachable":True,"fixtureProvisioned":False,
+        "executionEnabled":False,"authorizationVerified":False,
+        "reason":"DISPOSABLE_FIXTURE_REQUIRED"}
+
 @router.post("/sandbox/asaas/deferred-renewal")
 async def sandbox_deferred_renewal(body:SandboxDeferredRenewalRequest,authorization:str|None=Header(default=None)):
     from datetime import timedelta
