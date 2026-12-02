@@ -3446,7 +3446,7 @@ def _sandbox_switch_preflight(item,evidence,conventional):
     return {**result,"alignedPaidPeriod":True,"reason":"RECEIPT_AND_AUTHORIZATION_REVIEW_REQUIRED"}
 
 def _sandbox_log_evidence(item,evidence,preflight):
-    _billing_logger.info("Asaas sandbox recurrence evidence plan=%s cents=%s firstDue=%s result=%s paymentStatus=%s nextDue=%s pendingWithoutCapture=%s switchReview=%s oldNextDue=%s",
+    logging.getLogger("uvicorn.error").info("Asaas sandbox recurrence evidence plan=%s cents=%s firstDue=%s result=%s paymentStatus=%s nextDue=%s pendingWithoutCapture=%s switchReview=%s oldNextDue=%s",
         item["plan"],item["amount_cents"],item["first_due"],evidence.get("evidence"),
         evidence.get("firstPaymentStatus"),evidence.get("nextDueDate"),
         evidence.get("pendingWithoutCaptureObserved",False),preflight["reason"],preflight.get("oldNextDueDate"))
@@ -3461,7 +3461,7 @@ async def _sandbox_completed_recurrence_probe():
             _sandbox_deferred_table(conn)
             item=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE state='review' AND checkout_id IS NOT NULL ORDER BY created_at DESC LIMIT 1").fetchone()
         if item is None:
-            _billing_logger.info("Asaas sandbox recurrence audit no completed local test")
+            logging.getLogger("uvicorn.error").info("Asaas sandbox recurrence audit no completed local test")
             return
         evidence=await _sandbox_read_deferred_evidence(item)
         conventional=await _sandbox_conventional_evidence(item["user_id"])
@@ -3470,7 +3470,7 @@ async def _sandbox_completed_recurrence_probe():
                 entry["plan"],entry["amountCents"],entry["paymentStatus"],entry["subscriptionStatus"],entry["dueDate"],entry["nextDueDate"])
         _sandbox_log_evidence(item,evidence,_sandbox_switch_preflight(item,evidence,conventional))
     except Exception as exc:
-        _billing_logger.warning("Asaas sandbox recurrence audit unavailable type=%s",type(exc).__name__)
+        logging.getLogger("uvicorn.error").warning("Asaas sandbox recurrence audit unavailable type=%s",type(exc).__name__)
 
 @router.get("/sandbox/asaas/deferred-renewal/status")
 async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID|None=None,authorization:str|None=Header(default=None)):
@@ -3509,6 +3509,168 @@ async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID|None=None,autho
     _sandbox_log_evidence(item,evidence,preflight)
     return {**result,**evidence,"switchPreflight":preflight,"authorizationVerified":False}
 
+
+def _sandbox_proration_table(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS sandbox_proration (
+        ref TEXT PRIMARY KEY, user_id TEXT NOT NULL, renewal_ref TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL, checkout_id TEXT UNIQUE,
+        state TEXT NOT NULL, created_at REAL NOT NULL)""")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS sandbox_proration_open
+        ON sandbox_proration(renewal_ref) WHERE state IN ('creating','created','review','confirmed')""")
+
+def _sandbox_proration_fixture():
+    # Fixed experiment only. Real quotes MUST use the actual applied receipt,
+    # paid period, remaining time, and signed user acceptance.
+    from decimal import Decimal,ROUND_HALF_UP
+    old=_sandbox_tier("duo")["cents"]
+    new=_sandbox_tier("family")["cents"]
+    amount=int((Decimal(new-old)*14/30).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+    return {"fromPlan":"duo","toPlan":"family","paidCents":old,"targetCents":new,
+        "remainingDays":14,"periodDays":30,"chargeCents":amount,"simulated":True}
+
+def _sandbox_proration_payload(ref,amount):
+    return {"billingTypes":["CREDIT_CARD"],"chargeTypes":["DETACHED"],
+        "minutesToExpire":60,"externalReference":ref,
+        "callback":{k:PUBLIC_BASE_URL+"/api/billing/return/asaas-sandbox?result="+v for k,v in
+            (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
+        "items":[_asaas_checkout_item("Orb Upgrade - Sandbox",
+            "Teste avulso proporcional simulado; sem Premium real",amount)]}
+
+def _sandbox_proration_response(row):
+    return {"sandbox":True,"userId":row["user_id"],"checkoutRef":row["ref"],
+        "renewalRef":row["renewal_ref"],"state":row["state"],"chargeCents":row["amount_cents"],
+        "fixture":_sandbox_proration_fixture(),
+        "checkoutUrl":"https://sandbox.asaas.com/checkoutSession/show?id="+quote(row["checkout_id"],safe="") if row["checkout_id"] and row["state"]=="created" else None,
+        "productionEnabled":False,"entitlementGranted":False,"executionEnabled":False}
+
+@router.post("/sandbox/asaas/proration")
+async def sandbox_proration_start(authorization:str|None=Header(default=None)):
+    import time
+    identity=await _verified_identity(authorization)
+    if not identity.get("developer"):
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    async with _sandbox_lock:
+        with _sandbox_db() as conn:
+            _sandbox_deferred_table(conn)
+            _sandbox_proration_table(conn)
+            renewal=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE user_id=? AND plan='family' AND state='review' AND checkout_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",(uid,)).fetchone()
+            if renewal is None:
+                raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_FAMILY_RENEWAL_REQUIRED"})
+            existing=conn.execute("SELECT * FROM sandbox_proration WHERE renewal_ref=? AND state IN ('creating','created','review','confirmed')",(renewal["ref"],)).fetchone()
+            if existing is not None:
+                if existing["state"]=="created" and time.time()-existing["created_at"]<3300:
+                    return _sandbox_proration_response(existing)
+                raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_PRORATION_REVIEW_REQUIRED"})
+        try:
+            evidence=await _sandbox_read_deferred_evidence(renewal)
+        except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError):
+            raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_DEFERRED_STATUS_UNAVAILABLE"}) from None
+        if evidence.get("pendingWithoutCaptureObserved") is not True:
+            raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_FAMILY_EVIDENCE_REQUIRED"})
+        ref=str(uuid.uuid4())
+        cents=_sandbox_proration_fixture()["chargeCents"]
+        with _sandbox_db() as conn:
+            conn.execute("INSERT INTO sandbox_proration(ref,user_id,renewal_ref,amount_cents,state,created_at) VALUES(?,?,?,?,?,?)",
+                (ref,uid,renewal["ref"],cents,"creating",time.time()))
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                r=await client.post(ASAAS_SANDBOX_URL+"/checkouts",json=_sandbox_proration_payload(ref,cents),
+                    headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+            if r.status_code in (400,401,403,422):
+                summary=_sandbox_checkout_error_summary(r)
+                with _sandbox_db() as conn:
+                    conn.execute("UPDATE sandbox_proration SET state='rejected' WHERE ref=? AND state='creating' AND checkout_id IS NULL",(ref,))
+                raise HTTPException(502,detail={"code":"ASAAS_SANDBOX_PRORATION_REJECTED",**summary})
+            r.raise_for_status()
+            cid=_asaas_provider_id(r.json().get("id"))
+            if not cid: raise ValueError("missing checkout")
+        except (httpx.HTTPError,ValueError,TypeError,AttributeError):
+            raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_PRORATION_REVIEW_REQUIRED"}) from None
+        with _sandbox_db() as conn:
+            row=conn.execute("SELECT * FROM sandbox_proration WHERE ref=?",(ref,)).fetchone()
+            if row is None or row["checkout_id"] not in (None,cid):
+                raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_PRORATION_REVIEW_REQUIRED"})
+            conn.execute("UPDATE sandbox_proration SET checkout_id=COALESCE(checkout_id,?),state=CASE WHEN state='creating' THEN 'created' ELSE state END WHERE ref=?",(cid,ref))
+            return _sandbox_proration_response(conn.execute("SELECT * FROM sandbox_proration WHERE ref=?",(ref,)).fetchone())
+
+def _sandbox_proration_evidence(row,payments):
+    from decimal import Decimal
+    from datetime import date
+    base={"paymentVerified":False,"paymentStatus":None}
+    if not payments: return {**base,"evidence":"awaiting_provider_records"}
+    if len(payments)!=1: return {**base,"evidence":"provider_mismatch_review"}
+    pay=payments[0]
+    try:
+        if (not _asaas_provider_id(pay.get("id")) or not _asaas_provider_id(pay.get("customer"))
+            or pay.get("checkoutSession")!=row["checkout_id"] or pay.get("subscription")
+            or pay.get("installment") or pay.get("deleted") is True or pay.get("billingType")!="CREDIT_CARD"
+            or Decimal(str(pay["value"]))*100!=row["amount_cents"]):
+            return {**base,"evidence":"provider_mismatch_review"}
+        status=pay.get("status")
+        if status in ("CONFIRMED","RECEIVED"):
+            paid=date.fromisoformat(pay.get("paymentDate") or pay.get("confirmedDate"))
+            return {"paymentVerified":True,"paymentStatus":status,"paymentDate":paid.isoformat(),"evidence":"detached_payment_observed"}
+        if status in ("PENDING","AUTHORIZED","AWAITING_RISK_ANALYSIS","OVERDUE","REFUNDED","REFUND_IN_PROGRESS","CHARGEBACK_REQUESTED","CHARGEBACK_DISPUTE","PARTIALLY_REFUNDED"):
+            return {**base,"paymentStatus":status,"evidence":"payment_not_confirmed"}
+        return {**base,"evidence":"provider_mismatch_review"}
+    except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):
+        return {**base,"evidence":"provider_mismatch_review"}
+
+@router.get("/sandbox/asaas/proration/status")
+async def sandbox_proration_status(authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if not identity.get("developer"):
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    with _sandbox_db() as conn:
+        _sandbox_proration_table(conn)
+        row=conn.execute("SELECT * FROM sandbox_proration WHERE user_id=? ORDER BY created_at DESC LIMIT 1",(uid,)).fetchone()
+    if row is None: raise HTTPException(404,detail={"code":"ASAAS_SANDBOX_NOT_FOUND"})
+    result=_sandbox_proration_response(row)
+    if not row["checkout_id"]:
+        return {**result,"paymentVerified":False,"evidence":"checkout_creation_review"}
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            payments=await _sandbox_list_records(client,"payments",{"checkoutSession":row["checkout_id"]})
+        evidence=_sandbox_proration_evidence(row,payments)
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError):
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_PRORATION_STATUS_UNAVAILABLE"}) from None
+    if evidence["paymentVerified"]:
+        with _sandbox_db() as conn:
+            conn.execute("UPDATE sandbox_proration SET state='confirmed' WHERE ref=? AND state IN ('created','review','confirmed')",(row["ref"],))
+            row=conn.execute("SELECT * FROM sandbox_proration WHERE ref=?",(row["ref"],)).fetchone()
+    logging.getLogger("uvicorn.error").info("Asaas sandbox detached evidence cents=%s result=%s status=%s",
+        row["amount_cents"],evidence["evidence"],evidence["paymentStatus"])
+    return {**_sandbox_proration_response(row),**evidence}
+
+def _sandbox_proration_event(conn,body,event):
+    if event not in ("CHECKOUT_CREATED","CHECKOUT_PAID","CHECKOUT_CANCELED","CHECKOUT_EXPIRED"): return
+    checkout=body.get("checkout")
+    if not isinstance(checkout,dict): return
+    cid=_asaas_provider_id(checkout.get("id"))
+    if not cid: return
+    ref=checkout.get("externalReference")
+    _sandbox_proration_table(conn)
+    row=conn.execute("SELECT * FROM sandbox_proration WHERE checkout_id=?",(cid,)).fetchone()
+    if row is None and isinstance(ref,str):
+        row=conn.execute("SELECT * FROM sandbox_proration WHERE ref=?",(ref,)).fetchone()
+    if row is None: return
+    if ref not in (None,"",row["ref"]) or row["checkout_id"] not in (None,cid):
+        raise HTTPException(409,detail="Sandbox proration checkout mismatch")
+    expected={"CHECKOUT_CREATED":"ACTIVE","CHECKOUT_PAID":"PAID","CHECKOUT_CANCELED":"CANCELED","CHECKOUT_EXPIRED":"EXPIRED"}[event]
+    if checkout.get("status") not in (None,expected):
+        raise HTTPException(409,detail="Sandbox proration status mismatch")
+    state=row["state"]
+    if state=="creating" and event=="CHECKOUT_CREATED": state="created"
+    elif state in ("creating","created","review") and event=="CHECKOUT_PAID": state="review"
+    elif state in ("creating","created") and event in ("CHECKOUT_CANCELED","CHECKOUT_EXPIRED"):
+        state="canceled" if event=="CHECKOUT_CANCELED" else "expired"
+    conn.execute("UPDATE sandbox_proration SET checkout_id=COALESCE(checkout_id,?),state=? WHERE ref=?",(cid,state,row["ref"]))
 
 @router.get("/sandbox/asaas/status")
 async def asaas_sandbox_status(checkout_ref: str = Query(..., min_length=36, max_length=36), authorization: str | None = Header(default=None)):
@@ -3572,6 +3734,7 @@ def _sandbox_event(body: dict):
         if conn.execute("SELECT 1 FROM sandbox_events WHERE id=?", (eid,)).fetchone():
             return {"ok": True, "sandbox": True, "duplicate": True}
         _sandbox_deferred_event(conn,body,event)
+        _sandbox_proration_event(conn,body,event)
         row = conn.execute("""SELECT * FROM sandbox_checkout WHERE
             (?<>'' AND checkout_id=?) OR (?<>'' AND subscription_id=?) OR (?<>'' AND ref=?)""",
             (cid,cid,sid,sid,ref,ref)).fetchone()
