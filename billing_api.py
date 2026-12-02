@@ -1845,6 +1845,36 @@ async def premium_plan_change_quote(body:PremiumPlanChangeQuoteRequest,authoriza
         raise HTTPException(503,detail={"code":"PREMIUM_PLAN_QUOTE_UNAVAILABLE"})
     return {"userId":actor,**value,"executionEnabled":False,"draftOnly":True}
 
+async def _plan_switch_journal(actor, quote_id, action):
+    value=await _billing_rpc("orb_switch_journal_draft",{
+        "p_actor":actor,"p_quote":str(quote_id),"p_action":action})
+    if value is None and action=="read":
+        raise HTTPException(404,detail={"code":"PLAN_SWITCH_NOT_PREPARED"})
+    if (not isinstance(value,dict) or value.get("executionEnabled") is not False
+        or value.get("state") not in ("prepared","authorization_review","manual_review","abandoned")
+        or type(value.get("revision")) is not int or value["revision"]<0):
+        raise HTTPException(503,detail={"code":"PLAN_SWITCH_JOURNAL_UNAVAILABLE"})
+    try:
+        journal_id=str(uuid.UUID(value["id"]))
+    except (ValueError,TypeError,KeyError,AttributeError):
+        raise HTTPException(503,detail={"code":"PLAN_SWITCH_JOURNAL_UNAVAILABLE"}) from None
+    return {"id":journal_id,"state":value["state"],"revision":value["revision"],
+        "executionEnabled":False,"draftOnly":True}
+
+@router.post("/premium/plan-change/journal/{quote_id}")
+async def prepare_plan_switch_journal(quote_id:uuid.UUID,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if identity.get("developer"):
+        raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    return await _plan_switch_journal(str(uuid.UUID(identity["id"])),quote_id,"prepare")
+
+@router.get("/premium/plan-change/journal/{quote_id}")
+async def read_plan_switch_journal(quote_id:uuid.UUID,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if identity.get("developer"):
+        raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    return await _plan_switch_journal(str(uuid.UUID(identity["id"])),quote_id,"read")
+
 def _premium_payment_policy():
     # Target routing policy, NOT a production activation switch. Existing
     # checkout continues until the Asaas production integration is certified.
