@@ -1756,7 +1756,8 @@ async def _group_mutation(authorization, function, fields):
     elif function == "respond" and fields.get("p_accept"):
         await _group_check_accept(identity,fields)
     allowed = {"invite":"orb_premium_v2_invite","respond":"orb_premium_v2_respond",
-               "remove":"orb_premium_v2_remove","revoke":"orb_premium_v2_revoke"}
+               "remove":"orb_premium_v2_remove","revoke":"orb_premium_v2_revoke",
+               "leave":"orb_premium_v2_leave"}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
             result = await client.post(SUPABASE_URL+"/rest/v1/rpc/"+allowed[function],
@@ -1775,7 +1776,10 @@ async def _group_mutation(authorization, function, fields):
                          "SUBSCRIPTION_INACTIVE","NO_SHARED_PLAN","CANNOT_REMOVE_OWNER","INVALID_RESPONSE"}:
                 raise HTTPException(409,detail={"code":code})
             raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
-        return {"userId":actor,"result":result.json()}
+        value=result.json()
+        if function=="leave" and type(value) is not bool:
+            raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
+        return {"userId":actor,"result":value}
     except (httpx.HTTPError,ValueError,TypeError):
         raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"}) from None
 
@@ -1794,6 +1798,41 @@ async def premium_group_remove(body: GroupRemoveRequest, authorization: str | No
 @router.post("/premium/group/revoke")
 async def premium_group_revoke(body: GroupRevokeRequest, authorization: str | None = Header(default=None)):
     return await _group_mutation(authorization,"revoke",{"p_invite":str(body.inviteId)})
+
+class GroupLeaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subscriptionId: uuid.UUID
+
+@router.post("/premium/group/leave")
+async def premium_group_leave(body: GroupLeaveRequest, authorization: str | None = Header(default=None)):
+    # Actor is exclusively the verified session, never a client-supplied member.
+    return await _group_mutation(authorization,"leave",{"p_subscription":str(body.subscriptionId)})
+
+@router.get("/premium/group/expired-invites/{subscription_id}")
+async def premium_group_expired_invites(subscription_id:uuid.UUID, authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    actor=str(uuid.UUID(identity["id"]))
+    group=(await _group_snapshot_for_actor(actor)).get("group")
+    if (not isinstance(group,dict) or group.get("id")!=str(subscription_id)
+        or group.get("role")!="owner" or group.get("status")!="active"):
+        raise HTTPException(403,detail={"code":"NOT_OWNER"})
+    rows=await _billing_rpc("orb_premium_v2_expired_invites",{"p_actor":actor,"p_subscription":str(subscription_id)})
+    try:
+        if not isinstance(rows,list) or len(rows)>50:
+            raise ValueError("history")
+        items=[]
+        for row in rows:
+            invite=str(uuid.UUID(row["id"]))
+            user=str(uuid.UUID(row["userId"]))
+            expires=datetime.fromisoformat(row["expiresAt"].replace("Z","+00:00"))
+            if user==actor or expires.tzinfo is None or expires>datetime.now(timezone.utc):
+                raise ValueError("history scope")
+            items.append({"id":invite,"userId":user,"expiresAt":expires.isoformat()})
+        if len({x["userId"] for x in items})!=len(items):
+            raise ValueError("duplicate")
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"}) from None
+    return {"userId":actor,"items":items,"managementEnabled":_group_mutations_enabled()}
 
 class PremiumNotificationsReadRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
