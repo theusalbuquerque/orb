@@ -1863,6 +1863,116 @@ async def asaas_production_webhook(request: Request, asaas_access_token: str | N
         # Return failure rather than acknowledging a lost event.
         raise HTTPException(503,detail={"code":"ASAAS_EVENT_STORAGE_UNAVAILABLE"}) from None
 
+# Receipt reconciliation is separate from activation.  Only provider-confirmed
+# payment evidence associated with our own persisted checkout is accepted.
+async def _billing_rpc(name, fields):
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            r=await client.post(SUPABASE_URL+"/rest/v1/rpc/"+name,
+                headers=_group_service_headers(),json=fields)
+        if r.status_code in (400,409):
+            raise HTTPException(409,detail={"code":"ASAAS_RECEIPT_REVIEW_REQUIRED"})
+        r.raise_for_status()
+        return r.json()
+    except (httpx.HTTPError,ValueError,TypeError):
+        raise HTTPException(503,detail={"code":"ASAAS_RECONCILIATION_STORAGE_UNAVAILABLE"}) from None
+
+def _asaas_provider_id(value):
+    import re
+    return value if isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,200}",value) else None
+
+async def _asaas_verified_object(resource, object_id):
+    if resource not in ("payments","subscriptions") or not _asaas_provider_id(object_id):
+        raise HTTPException(409,detail={"code":"ASAAS_INVALID_PROVIDER_ID"})
+    creds=_asaas_production_credentials()
+    if not creds:
+        raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            r=await client.get(ASAAS_PRODUCTION_URL+"/"+resource+"/"+object_id,
+                headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+        r.raise_for_status()
+        obj=r.json()
+        if not isinstance(obj,dict) or obj.get("id")!=object_id:
+            raise ValueError("object mismatch")
+        return obj
+    except (httpx.HTTPError,ValueError,TypeError):
+        raise HTTPException(503,detail={"code":"ASAAS_PROVIDER_READ_FAILED"}) from None
+
+def _verified_receipt_fields(payment, subscription, intent):
+    import calendar
+    from decimal import Decimal,InvalidOperation
+    from datetime import date, time, timedelta
+    def reject():
+        raise HTTPException(409,detail={"code":"ASAAS_RECEIPT_REVIEW_REQUIRED"})
+    def cents(v):
+        try:
+            x=Decimal(str(v))*100
+            if not x.is_finite() or x<=0 or x!=x.to_integral_value(): reject()
+            return int(x)
+        except (InvalidOperation,ValueError,TypeError,OverflowError): reject()
+    if (payment.get("status") not in {"CONFIRMED","RECEIVED"}
+        or payment.get("deleted") is True or payment.get("billingType")!="CREDIT_CARD"
+        or subscription.get("cycle")!="MONTHLY" or subscription.get("billingType")!="CREDIT_CARD"
+        or subscription.get("deleted") is True
+        or subscription.get("id")!=payment.get("subscription")
+        or not payment.get("customer") or payment.get("customer")!=subscription.get("customer")):
+        reject()
+    amount=cents(payment.get("value"))
+    if amount!=intent.get("amountCents") or cents(subscription.get("value"))!=amount: reject()
+    checkout=_asaas_provider_id(payment.get("checkoutSession"))
+    sid=_asaas_provider_id(subscription.get("id"))
+    pid=_asaas_provider_id(payment.get("id"))
+    if not sid or not pid or not intent.get("checkoutId"): reject()
+    if checkout is not None and checkout!=intent.get("checkoutId"): reject()
+    if intent.get("subscriptionId") is None and checkout!=intent.get("checkoutId"): reject()
+    if intent.get("subscriptionId") not in (None,sid): reject()
+    # Use the provider's original cycle due date, not webhook arrival time.
+    # Date-only payment fields are represented at start of day in Brazil.
+    try:
+        due=date.fromisoformat(payment.get("originalDueDate") or payment.get("dueDate"))
+        paid=date.fromisoformat(payment.get("paymentDate") or payment.get("confirmedDate"))
+        y,m=due.year+(due.month==12),due.month%12+1
+        end=date(y,m,min(due.day,calendar.monthrange(y,m)[1]))
+        tz=timezone(timedelta(hours=-3))
+        fmt=lambda d:datetime.combine(d,time.min,tzinfo=tz).isoformat()
+    except (ValueError,TypeError,OverflowError): reject()
+    return {"p_intent":intent["id"],"p_checkout_id":checkout,"p_subscription_id":sid,
+            "p_payment_id":pid,"p_amount_cents":amount,"p_paid_at":fmt(paid),
+            "p_period_start":fmt(due),"p_period_end":fmt(end)}
+
+async def _reconcile_verified_asaas_payment(event_id):
+    event=await _billing_rpc("orb_premium_v2_payment_event",{"p_event_id":event_id})
+    if not isinstance(event,dict):
+        raise HTTPException(404,detail={"code":"ASAAS_EVENT_NOT_FOUND"})
+    if event.get("eventType") not in ("PAYMENT_CONFIRMED","PAYMENT_RECEIVED"):
+        raise HTTPException(409,detail={"code":"ASAAS_EVENT_NOT_SETTLEMENT"})
+    payment=await _asaas_verified_object("payments",event.get("paymentId"))
+    sid=_asaas_provider_id(payment.get("subscription"))
+    if not sid:
+        raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_RECURRING"})
+    intent=await _billing_rpc("orb_premium_v2_match_payment",{"p_environment":"production",
+        "p_checkout_id":_asaas_provider_id(payment.get("checkoutSession")),"p_subscription_id":sid})
+    if not isinstance(intent,dict):
+        raise HTTPException(409,detail={"code":"ASAAS_PAYMENT_NOT_LINKED"})
+    subscription=await _asaas_verified_object("subscriptions",sid)
+    fields=_verified_receipt_fields(payment,subscription,intent)
+    result=await _billing_rpc("orb_premium_v2_reconcile_event",{"p_event_id":event_id,**fields})
+    if not isinstance(result,dict) or result.get("entitlementGranted") is not False:
+        raise HTTPException(503,detail={"code":"ASAAS_RECONCILIATION_INVALID_RESPONSE"})
+    return result
+
+class AsaasReconcileRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    eventId: str=Field(min_length=1,max_length=200,pattern=r"^[A-Za-z0-9_.-]+$")
+
+@router.post("/premium/asaas/reconcile-payment")
+async def asaas_reconcile_payment(body: AsaasReconcileRequest,authorization: str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if not identity["developer"]:
+        raise HTTPException(403,detail={"code":"ASAAS_RECONCILIATION_OWNER_ONLY"})
+    return await _reconcile_verified_asaas_payment(body.eventId)
+
 @router.get("/premium/payment-options")
 async def premium_payment_options():
     return _premium_payment_policy()
