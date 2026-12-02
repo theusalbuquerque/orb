@@ -1750,6 +1750,59 @@ async def _asaas_production_probe():
     except (httpx.HTTPError,ValueError,AttributeError):
         raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_PROBE_FAILED"}) from None
 
+async def _asaas_production_webhook_configuration():
+    creds = _asaas_production_credentials()
+    if not creds:
+        return {"status":"not_configured"}
+    expected = PUBLIC_BASE_URL.rstrip("/") + "/api/billing/webhooks/asaas-production"
+    required = {"PAYMENT_CONFIRMED","PAYMENT_RECEIVED","PAYMENT_REFUNDED",
+                "PAYMENT_OVERDUE","SUBSCRIPTION_DELETED","CHECKOUT_PAID"}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            r = await client.get(ASAAS_PRODUCTION_URL+"/webhooks",
+                params={"offset":0,"limit":100},
+                headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+        if r.status_code != 200:
+            return {"status":"api_rejected","http":r.status_code}
+        data = r.json()
+        matches = [item for item in data.get("data",[]) if isinstance(item,dict)
+                   and item.get("url")==expected]
+        if not matches:
+            return {"status":"not_found_on_page","hasMore":data.get("hasMore") is True}
+        hook = matches[0]
+        token = hook.get("authToken")
+        token_match = (hmac.compare_digest(token,creds[1]) if isinstance(token,str)
+                       and token and "*" not in token else None)
+        events = hook.get("events")
+        missing = sorted(required-set(events)) if isinstance(events,list) and all(isinstance(x,str) for x in events) else None
+        return {"status":"found","matches":len(matches),"enabled":hook.get("enabled") is True,
+                "interrupted":hook.get("interrupted"),"tokenMatches":token_match,"missingEvents":missing}
+    except (httpx.HTTPError,ValueError,AttributeError,TypeError):
+        return {"status":"unavailable"}
+
+_production_startup_checked = False
+@router.on_event("startup")
+async def _asaas_production_startup_check():
+    global _production_startup_checked
+    if _production_startup_checked or not _asaas_production_credentials():
+        return
+    _production_startup_checked = True
+    log = logging.getLogger("uvicorn.error")
+    try:
+        account = await _asaas_production_probe()
+        log.info("Asaas production read-only probe accountStatus=%s",account)
+    except HTTPException as exc:
+        detail=exc.detail if isinstance(exc.detail,dict) else {}
+        log.warning("Asaas production probe failed HTTP=%s providerHTTP=%s",exc.status_code,detail.get("providerStatus"))
+        return
+    result=await _asaas_production_webhook_configuration()
+    log.info("Asaas production webhook configuration=%s",result)
+    try:
+        snapshot=await _group_snapshot_for_actor(str(uuid.uuid4()))
+        log.info("Asaas production Supabase service read=%s",snapshot.get("group") is None)
+    except HTTPException as exc:
+        log.warning("Asaas production Supabase service read failed HTTP=%s",exc.status_code)
+
 @router.get("/premium/asaas/production-diagnostic")
 async def asaas_production_diagnostic(authorization: str | None = Header(default=None)):
     identity=await _verified_identity(authorization)
