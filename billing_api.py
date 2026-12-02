@@ -1624,7 +1624,7 @@ async def _group_snapshot_for_actor(actor: str):
         if not isinstance(value, dict) or not isinstance(value.get("invites"), list):
             raise ValueError("Invalid group snapshot")
         return {"userId": actor, "group": value.get("group"),
-                "invites": value["invites"], "managementEnabled": False}
+                "invites": value["invites"], "managementEnabled": _group_mutations_enabled()}
     except (httpx.HTTPError, ValueError, TypeError):
         raise HTTPException(503, detail={"code": "PREMIUM_GROUP_STORAGE_UNAVAILABLE"}) from None
 
@@ -1671,7 +1671,59 @@ def _quote_plan_change(current: str, target: str, paid_cents: int,
 # Kept fail-closed until the provider reconciliation, legacy subscription
 # conflict check and entitlement cutover have all been implemented and tested.
 def _group_mutations_enabled():
-    return False
+    # Keep membership writes closed until actual paid entitlements and the
+    # commercial cutover are both enabled. No client/sandbox override.
+    return _asaas_sales_enabled() and _shared_entitlements_enabled()
+
+async def _group_candidate_eligible(identity):
+    actor=str(uuid.UUID(identity["id"]))
+    if identity.get("developer") is True:
+        raise HTTPException(409,detail={"code":"RECIPIENT_UNAVAILABLE"})
+    snapshot=await _billing_rpc("orb_premium_v2_checkout_preflight",{"p_actor":actor})
+    if (not isinstance(snapshot,dict) or type(snapshot.get("hasMembership")) is not bool
+        or type(snapshot.get("hasCourtesy")) is not bool or not isinstance(snapshot.get("legacyLinks"),list)):
+        raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
+    if snapshot["hasMembership"] or snapshot["hasCourtesy"] or snapshot.get("openIntent") is not None:
+        raise HTTPException(409,detail={"code":"RECIPIENT_UNAVAILABLE"})
+    try:
+        await _asaas_assert_no_legacy_contract(identity,snapshot)
+    except HTTPException as exc:
+        if exc.status_code==409:
+            raise HTTPException(409,detail={"code":"RECIPIENT_UNAVAILABLE"}) from None
+        raise
+
+async def _group_check_invite(actor, fields):
+    # Verify owner/paid plan BEFORE looking up another user's identity.
+    paid=await _billing_rpc("orb_premium_v2_paid_entitlement",{"p_actor":actor})
+    if (not isinstance(paid,dict) or paid.get("userId")!=actor or paid.get("role")!="owner"
+        or paid.get("subscriptionId")!=fields["p_subscription"]):
+        raise HTTPException(403,detail={"code":"NOT_OWNER"})
+    if paid.get("status")!="active":
+        raise HTTPException(409,detail={"code":"SUBSCRIPTION_INACTIVE"})
+    if paid.get("tier") not in ("duo","family"):
+        raise HTTPException(409,detail={"code":"NO_SHARED_PLAN"})
+    if fields["p_recipient"]==actor:
+        raise HTTPException(409,detail={"code":"INVALID_RECIPIENT"})
+    try:
+        candidate=await _asaas_activation_identity(fields["p_recipient"])
+        await _group_candidate_eligible(candidate)
+    except HTTPException as exc:
+        # The inviter must not learn the recipient's email, provider status,
+        # billing history, account existence or internal provider error codes.
+        if exc.status_code in (401,403,404,409):
+            raise HTTPException(409,detail={"code":"RECIPIENT_UNAVAILABLE"}) from None
+        raise HTTPException(503,detail={"code":"PREMIUM_RECIPIENT_VERIFICATION_UNAVAILABLE"}) from None
+
+async def _group_check_accept(identity, fields):
+    actor=str(uuid.UUID(identity["id"]))
+    ctx=await _billing_rpc("orb_premium_v2_invite_response_context",{"p_actor":actor,"p_invite":fields["p_invite"]})
+    if not isinstance(ctx,dict) or ctx.get("id")!=fields["p_invite"]:
+        raise HTTPException(403,detail={"code":"INVITE_NOT_FOUND"})
+    if ctx.get("status")=="pending":
+        await _group_candidate_eligible(identity)
+    # The SQL transaction rechecks receipt, group, slot, invite expiry and
+    # conflicts under lock. Completed invitation responses are idempotent.
+
 
 class GroupInviteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -1697,10 +1749,10 @@ async def _group_mutation(authorization, function, fields):
     if not _group_mutations_enabled():
         raise HTTPException(409, detail={"code":"PREMIUM_GROUPS_NOT_LIVE"})
     actor = str(uuid.UUID(identity["id"]))
-    if function == "respond" and fields.get("p_accept"):
-        # This check must be replaced with complete verified paid-provider
-        # reconciliation before enabling the feature. Never allow premature accept.
-        raise HTTPException(409, detail={"code":"PREMIUM_ACCEPT_NOT_LIVE"})
+    if function == "invite":
+        await _group_check_invite(actor,fields)
+    elif function == "respond" and fields.get("p_accept"):
+        await _group_check_accept(identity,fields)
     allowed = {"invite":"orb_premium_v2_invite","respond":"orb_premium_v2_respond",
                "remove":"orb_premium_v2_remove","revoke":"orb_premium_v2_revoke"}
     try:
@@ -1716,7 +1768,7 @@ async def _group_mutation(authorization, function, fields):
             if code in {"NOT_OWNER","INVITE_NOT_FOUND"}:
                 raise HTTPException(403,detail={"code":code})
             if code in {"PLAN_FULL","RECIPIENT_UNAVAILABLE","INVALID_RECIPIENT",
-                        "SUBSCRIPTION_INACTIVE","NO_SHARED_PLAN","CANNOT_REMOVE_OWNER"}:
+                         "SUBSCRIPTION_INACTIVE","NO_SHARED_PLAN","CANNOT_REMOVE_OWNER","INVALID_RESPONSE"}:
                 raise HTTPException(409,detail={"code":code})
             raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
         return {"userId":actor,"result":result.json()}
