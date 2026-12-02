@@ -2553,6 +2553,18 @@ def _production_checkout_response(actor,intent_id,checkout_id,plan):
         "status":"pending","provider":"asaas","planTier":plan,"amount":tier["cents"]/100,
         "currency":"BRL","requiresConfirmation":False}
 
+async def _require_pilot_readiness():
+    # Read-only gate before reserving a checkout. Unknown or masked token
+    # evidence must be reviewed, never treated as a successful match.
+    if await _asaas_production_probe()!="APPROVED":
+        raise HTTPException(503,detail={"code":"ASAAS_PILOT_ACCOUNT_NOT_APPROVED"})
+    hook=await _asaas_production_webhook_configuration()
+    if not (isinstance(hook,dict) and hook.get("status")=="found"
+        and hook.get("matches")==1 and hook.get("enabled") is True
+        and hook.get("interrupted") is False and hook.get("tokenMatches") is True
+        and hook.get("missingEvents")==[]):
+        raise HTTPException(503,detail={"code":"ASAAS_PILOT_WEBHOOK_REVIEW_REQUIRED"})
+
 async def _create_production_checkout(identity,authorization,plan):
     if not _asaas_sales_enabled() and not _asaas_pilot_checkout_enabled(identity,plan):
         raise HTTPException(503,detail={"code":"ASAAS_SALES_DISABLED"})
@@ -2561,6 +2573,8 @@ async def _create_production_checkout(identity,authorization,plan):
         raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
     actor=str(uuid.UUID(identity["id"]))
     async with _checkout_locks.setdefault(actor,asyncio.Lock()):
+        if not _asaas_sales_enabled():
+            await _require_pilot_readiness()
         await _asaas_checkout_preflight(identity,authorization)
         reservation=await _billing_rpc("orb_premium_v2_reserve_checkout",
             {"p_actor":actor,"p_tier":plan,"p_environment":"production"})
