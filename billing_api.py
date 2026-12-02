@@ -1816,6 +1816,35 @@ async def premium_group_notifications_read(body:PremiumNotificationsReadRequest,
         raise HTTPException(503,detail={"code":"PREMIUM_NOTIFICATIONS_UNAVAILABLE"})
     return {"userId":actor,"updated":value}
 
+class PremiumPlanChangeQuoteRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    targetPlan: Literal["individual","duo","family"]
+    retainedMemberIds: list[uuid.UUID]|None=Field(default=None,max_length=6)
+    prepare: bool=False
+
+@router.post("/premium/plan-change/quote")
+async def premium_plan_change_quote(body:PremiumPlanChangeQuoteRequest,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    actor=str(uuid.UUID(identity["id"]))
+    if identity.get("developer"):
+        raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    keep=None if body.retainedMemberIds is None else [str(x) for x in body.retainedMemberIds]
+    if keep is not None and len(set(keep))!=len(keep):
+        raise HTTPException(422,detail={"code":"INVALID_RETAINED_MEMBERS"})
+    # The database derives the price, receipt, owner and membership itself.
+    # Preparing a draft neither schedules a plan change nor charges the card.
+    value=await _billing_rpc("orb_premium_v2_quote_change",{"p_actor":actor,"p_target":body.targetPlan,
+        "p_keep":keep,"p_prepare":body.prepare})
+    if (not isinstance(value,dict) or value.get("toTier")!=body.targetPlan or value.get("currency")!="BRL"
+        or value.get("fromTier") not in SANDBOX_TIERS or value.get("fromTier")==body.targetPlan
+        or type(value.get("chargeNowCents")) is not int or value["chargeNowCents"]<0
+        or value.get("nextRenewalCents")!=SANDBOX_TIERS[body.targetPlan]["cents"]
+        or value.get("executionEnabled") is not False
+        or value.get("requiresVerifiedAuthorization") is not True
+        or (body.prepare and not value.get("quoteId"))):
+        raise HTTPException(503,detail={"code":"PREMIUM_PLAN_QUOTE_UNAVAILABLE"})
+    return {"userId":actor,**value,"executionEnabled":False,"draftOnly":True}
+
 def _premium_payment_policy():
     # Target routing policy, NOT a production activation switch. Existing
     # checkout continues until the Asaas production integration is certified.
