@@ -3122,6 +3122,159 @@ async def asaas_sandbox_checkout(body: SandboxCheckoutRequest, authorization: st
             row = conn.execute("SELECT * FROM sandbox_checkout WHERE ref=?", (ref,)).fetchone()
         return _sandbox_response(row,uid)
 
+# Isolated hosted-checkout experiment: determine whether a future first
+# due date really avoids a charge today. Never touches production state.
+class SandboxDeferredRenewalRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    plan: Literal["individual","duo","family"]
+
+def _sandbox_deferred_table(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS sandbox_deferred_renewal (
+        ref TEXT PRIMARY KEY, user_id TEXT NOT NULL, plan TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL, first_due TEXT NOT NULL,
+        checkout_id TEXT UNIQUE, state TEXT NOT NULL, created_at REAL NOT NULL)""")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS sandbox_deferred_one_open
+        ON sandbox_deferred_renewal(user_id) WHERE state IN ('creating','created','review')""")
+
+def _sandbox_deferred_payload(ref, plan, first_due):
+    tier=_sandbox_tier(plan)
+    return {"billingTypes":["CREDIT_CARD"],"chargeTypes":["RECURRENT"],
+        "minutesToExpire":60,"externalReference":ref,
+        "callback":{k:PUBLIC_BASE_URL+"/api/billing/return/asaas-sandbox?result="+v for k,v in
+            (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
+        "items":[{"name":"Orb Premium "+tier["name"]+" - SANDBOX FUTURE RENEWAL",
+            "description":"Teste sem acesso Premium real; primeira recorrencia futura",
+            "quantity":1,"value":tier["cents"]/100}],
+        "subscription":{"cycle":"MONTHLY","nextDueDate":first_due+" 00:00:00"}}
+
+def _sandbox_deferred_response(row):
+    cid=row["checkout_id"]
+    return {"sandbox":True,"userId":row["user_id"],"checkoutRef":row["ref"],"plan":row["plan"],
+        "firstDueDate":row["first_due"],"renewalCents":row["amount_cents"],"expectedChargeNowCents":0,
+        "state":row["state"],"checkoutUrl":"https://sandbox.asaas.com/checkoutSession/show?id="+quote(cid,safe="") if cid else None,
+        "entitlementGranted":False,"productionEnabled":False}
+
+@router.post("/sandbox/asaas/deferred-renewal")
+async def sandbox_deferred_renewal(body:SandboxDeferredRenewalRequest,authorization:str|None=Header(default=None)):
+    from datetime import timedelta
+    import time
+    # Unlike ordinary developer preview, require the real remote identity.
+    identity=await _verified_identity(authorization)
+    if not identity.get("developer"):
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    due=(datetime.now(timezone(timedelta(hours=-3))).date()+timedelta(days=14)).isoformat()
+    async with _sandbox_lock:
+        with _sandbox_db() as conn:
+            _sandbox_deferred_table(conn)
+            existing=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE user_id=? AND state IN ('creating','created','review')",(uid,)).fetchone()
+            if existing:
+                if existing["plan"]==body.plan and existing["state"]=="created" and time.time()-existing["created_at"]<3300:
+                    return _sandbox_deferred_response(existing)
+                raise HTTPException(409,detail={"code":"ASAAS_SANDBOX_DEFERRED_REVIEW_REQUIRED"})
+            ref=str(uuid.uuid4())
+            conn.execute("INSERT INTO sandbox_deferred_renewal(ref,user_id,plan,amount_cents,first_due,state,created_at) VALUES(?,?,?,?,?,?,?)",
+                (ref,uid,body.plan,_sandbox_tier(body.plan)["cents"],due,"creating",time.time()))
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                r=await client.post(ASAAS_SANDBOX_URL+"/checkouts",json=_sandbox_deferred_payload(ref,body.plan,due),
+                    headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+            r.raise_for_status()
+            cid=_asaas_provider_id(r.json().get("id"))
+            if not cid: raise ValueError("missing checkout")
+        except (httpx.HTTPError,ValueError,TypeError,AttributeError):
+            # Retain the attempt. Do not blindly create a second recurrence.
+            raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_DEFERRED_REVIEW_REQUIRED"}) from None
+        with _sandbox_db() as conn:
+            conn.execute("UPDATE sandbox_deferred_renewal SET checkout_id=?,state='created' WHERE ref=? AND state='creating'",(cid,ref))
+            return _sandbox_deferred_response(conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE ref=?",(ref,)).fetchone())
+
+def _sandbox_deferred_evidence(row,payments,subscription):
+    from datetime import date
+    from decimal import Decimal,InvalidOperation
+    def cents(value):
+        try:
+            n=Decimal(str(value))*100
+            return int(n) if n.is_finite() and n==n.to_integral_value() else None
+        except (InvalidOperation,ValueError,TypeError,OverflowError):
+            return None
+    due=date.fromisoformat(row["first_due"])
+    if not payments:
+        return {"evidence":"awaiting_provider_records","prematureCharge":False,"recurrenceObserved":False}
+    try:
+        sid=subscription.get("id")
+        customer=subscription.get("customer")
+        if (not _asaas_provider_id(sid) or not _asaas_provider_id(customer)
+            or subscription.get("status")!="ACTIVE" or subscription.get("deleted") is True
+            or subscription.get("billingType")!="CREDIT_CARD" or subscription.get("cycle")!="MONTHLY"
+            or cents(subscription.get("value"))!=row["amount_cents"]):
+            raise ValueError("subscription")
+        early=False
+        first=False
+        allowed={"PENDING","CONFIRMED","RECEIVED","AUTHORIZED","AWAITING_RISK_ANALYSIS"}
+        for pay in payments:
+            if (pay.get("checkoutSession")!=row["checkout_id"] or pay.get("subscription")!=sid
+                or pay.get("customer")!=customer or pay.get("billingType")!="CREDIT_CARD"
+                or cents(pay.get("value"))!=row["amount_cents"] or pay.get("status") not in allowed
+                or pay.get("deleted") is True):
+                raise ValueError("payment")
+            pd=date.fromisoformat(pay["dueDate"])
+            first=first or pd==due
+            if pd<due: early=True
+            if pay.get("status") in ("CONFIRMED","RECEIVED","AUTHORIZED"):
+                paid=pay.get("paymentDate") or pay.get("confirmedDate")
+                if not paid or date.fromisoformat(paid)<due: early=True
+        if early: return {"evidence":"premature_charge_or_authorization_review","prematureCharge":True,"recurrenceObserved":True}
+        if not first: raise ValueError("first due date missing")
+        return {"evidence":"future_recurrence_observed","prematureCharge":False,"recurrenceObserved":True}
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return {"evidence":"provider_mismatch_review","prematureCharge":None,"recurrenceObserved":False}
+
+@router.get("/sandbox/asaas/deferred-renewal/status")
+async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    if not identity.get("developer"):
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    with _sandbox_db() as conn:
+        _sandbox_deferred_table(conn)
+        item=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE ref=? AND user_id=?",(str(checkout_ref),uid)).fetchone()
+    if item is None:
+        raise HTTPException(404,detail={"code":"ASAAS_SANDBOX_NOT_FOUND"})
+    result=_sandbox_deferred_response(item)
+    cid=_asaas_provider_id(item["checkout_id"])
+    if not cid:
+        return {**result,"evidence":"checkout_creation_review","authorizationVerified":False}
+    headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+            r=await client.get(ASAAS_SANDBOX_URL+"/payments",headers=headers,params={"checkoutSession":cid,"limit":100})
+            r.raise_for_status()
+            data=r.json()
+            payments=data.get("data")
+            if (not isinstance(payments,list) or data.get("hasMore") is not False
+                or any(not isinstance(p,dict) for p in payments)):
+                raise ValueError("incomplete payment list")
+            subscription={}
+            if payments:
+                ids={_asaas_provider_id(p.get("subscription")) for p in payments}
+                if len(ids)!=1 or None in ids: raise ValueError("multiple or missing subscriptions")
+                sid=ids.pop()
+                r=await client.get(ASAAS_SANDBOX_URL+"/subscriptions/"+sid,headers=headers)
+                r.raise_for_status()
+                subscription=r.json()
+                if not isinstance(subscription,dict) or subscription.get("id")!=sid: raise ValueError("wrong subscription")
+        evidence=_sandbox_deferred_evidence(item,payments,subscription)
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError):
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_DEFERRED_STATUS_UNAVAILABLE"}) from None
+    # Observed recurrence is evidence for sandbox review, not a verified
+    # authorization to cancel an existing live contract.
+    return {**result,**evidence,"authorizationVerified":False}
+
 @router.get("/sandbox/asaas/status")
 async def asaas_sandbox_status(checkout_ref: str = Query(..., min_length=36, max_length=36), authorization: str | None = Header(default=None)):
     identity = await _sandbox_owner(authorization)
