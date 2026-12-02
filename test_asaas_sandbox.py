@@ -39,8 +39,9 @@ class SandboxIsolation(unittest.TestCase):
             self.assertEqual(client.post.await_count,1)
             event={'id':'e1','event':'CHECKOUT_PAID','checkout':{'id':'sandbox-checkout-123','externalReference':ref}}
             self.assertEqual(self.client.post('/api/billing/webhooks/asaas',json=event).status_code,401)
-            self.assertTrue(self.client.post('/api/billing/webhooks/asaas',json=event,headers={'asaas-access-token':'fake-test-token'}).json()['sandbox'])
-            self.assertTrue(self.client.post('/api/billing/webhooks/asaas',json=event,headers={'asaas-access-token':'fake-test-token'}).json()['duplicate'])
+            with patch.object(b,"_billing_rpc",AsyncMock(return_value={"matched":False})):
+                self.assertTrue(self.client.post('/api/billing/webhooks/asaas',json=event,headers={'asaas-access-token':'fake-test-token'}).json()['sandbox'])
+                self.assertTrue(self.client.post('/api/billing/webhooks/asaas',json=event,headers={'asaas-access-token':'fake-test-token'}).json()['duplicate'])
             state=self.client.get('/api/billing/sandbox/asaas/status',params={'checkout_ref':ref}).json()
             self.assertEqual(state['status'],'paid'); self.assertNotIn('premium',state)
             self.assertFalse(self.db.exists())

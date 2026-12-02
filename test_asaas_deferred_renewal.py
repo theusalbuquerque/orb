@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx
 import billing_api as b
+from sandbox_test_store import FakeSandboxStore
 
 class DeferredRenewalTests(unittest.TestCase):
     def setUp(self):
@@ -15,6 +16,11 @@ class DeferredRenewalTests(unittest.TestCase):
         cfg=patch.multiple(b,DB_PATH=str(self.db),ASAAS_API=b.ASAAS_SANDBOX_URL,ASAAS_API_KEY="test",ASAAS_WEBHOOK_TOKEN="test-token")
         cfg.start();self.addCleanup(cfg.stop)
         self.owner={"id":str(uuid.uuid4()),"developer":True}
+        self.store=FakeSandboxStore()
+        durable=patch.object(b,"_billing_rpc",side_effect=self.store.__call__)
+        durable.start();self.addCleanup(durable.stop)
+        recovery=patch.object(b,"_sandbox_recover_family",AsyncMock(return_value=None))
+        recovery.start();self.addCleanup(recovery.stop)
         app=FastAPI();app.include_router(b.router);self.client=TestClient(app)
         self.path="/api/billing/sandbox/asaas/deferred-renewal"
         self.row={"first_due":"2027-01-15","amount_cents":1197,"checkout_id":"chk_1"}
@@ -122,35 +128,22 @@ class DeferredRenewalTests(unittest.TestCase):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,409)
             self.assertEqual(upstream.post.await_count,1)
         self.assertFalse(self.db.exists())
-    def test_unbound_recovery_and_new_attempt(self):
+    def test_unbound_reservation_survives_restart_and_blocks_retry(self):
         import time
         b._sandbox_lock=asyncio.Lock()
-        with b._sandbox_db() as conn:
-            b._sandbox_deferred_table(conn)
-            ref=str(uuid.uuid4())
-            conn.execute("INSERT INTO sandbox_deferred_renewal(ref,user_id,plan,amount_cents,first_due,state,created_at) VALUES(?,?,?,?,?,?,?)",
-                (ref,self.owner["id"],"duo",1197,"2027-01-15","creating",time.time()-180))
+        ref=str(uuid.uuid4())
+        self.store.seed("renewal",self.owner["id"],ref,"duo",1197,"2027-01-15",created_at=time.time()-180)
         upstream=AsyncMock();upstream.__aenter__.return_value=upstream
-        upstream.get.return_value=httpx.Response(200,json={"data":[],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))
-        upstream.post.return_value=httpx.Response(200,json={"id":"chk_recovered"},request=httpx.Request("POST",b.ASAAS_SANDBOX_URL+"/checkouts"))
         with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
-            r=self.client.post(self.path,json={"plan":"duo"})
-            self.assertEqual(r.status_code,200,r.text)
-            self.assertNotEqual(r.json()["checkoutRef"],ref)
-            self.assertEqual(upstream.get.await_count,2)
-            self.assertEqual(upstream.post.await_count,1)
-            with b._sandbox_db() as conn:
-                self.assertEqual(conn.execute("SELECT state FROM sandbox_deferred_renewal WHERE ref=?",(ref,)).fetchone()["state"],"abandoned")
+            self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,409)
+            upstream.post.assert_not_awaited()
+            self.assertEqual(self.store.rows[ref]["state"],"creating")
         self.assertFalse(self.db.exists())
     def test_unbound_with_provider_record_stays_blocked(self):
         import time
         b._sandbox_lock=asyncio.Lock()
-        with b._sandbox_db() as conn:
-            b._sandbox_deferred_table(conn)
-            conn.execute("INSERT INTO sandbox_deferred_renewal(ref,user_id,plan,amount_cents,first_due,state,created_at) VALUES(?,?,?,?,?,?,?)",
-                (str(uuid.uuid4()),self.owner["id"],"duo",1197,"2027-01-15","creating",time.time()-180))
+        self.store.seed("renewal",self.owner["id"],str(uuid.uuid4()),"duo",1197,"2027-01-15",created_at=time.time()-180)
         upstream=AsyncMock();upstream.__aenter__.return_value=upstream
-        upstream.get.return_value=httpx.Response(200,json={"data":[{"id":"sub_1"}],"hasMore":False},request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/subscriptions"))
         with patch.object(b,"_verified_identity",AsyncMock(return_value=self.owner)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,409)
             upstream.post.assert_not_awaited()
@@ -229,6 +222,25 @@ class DeferredRenewalTests(unittest.TestCase):
         self.assertEqual(upstream.get.call_args.kwargs["params"]["subscription"],"sub_1")
         upstream.post.assert_not_awaited()
         upstream.delete.assert_not_awaited()
+    def test_historical_family_recovery_requires_unique_matching_provider_record(self):
+        pay={**self.payment,"id":"pay_family","dateCreated":"2026-12-02","dueDate":"2026-12-16",
+            "value":28.97,"externalReference":str(uuid.uuid4())}
+        upstream=AsyncMock();upstream.__aenter__.return_value=upstream
+        upstream.get.return_value=httpx.Response(200,json={"data":[pay],"hasMore":False},
+            request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))
+        with patch.object(b.httpx,"AsyncClient",return_value=upstream),patch.object(b,"_sandbox_read_deferred_evidence",AsyncMock(return_value={"pendingWithoutCaptureObserved":True})):
+            row=asyncio.run(b._sandbox_recovery_candidate())
+            self.assertEqual(row["ref"],pay["externalReference"])
+            self.assertEqual(row["first_due"],"2026-12-16")
+            self.assertEqual(row["amount_cents"],2897)
+            self.assertEqual(upstream.get.call_args.kwargs["params"]["dueDate[ge]"],"2026-12-16")
+            upstream.post.assert_not_awaited()
+            upstream.get.return_value=httpx.Response(200,json={"data":[pay,{**pay,"id":"pay_other"}],"hasMore":False},
+                request=httpx.Request("GET",b.ASAAS_SANDBOX_URL+"/payments"))
+            from fastapi import HTTPException
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(b._sandbox_recovery_candidate())
+            self.assertEqual(error.exception.status_code,409)
     def test_owner_and_environment_required(self):
         with patch.object(b,"_verified_identity",AsyncMock(return_value={**self.owner,"developer":False})):
             self.assertEqual(self.client.post(self.path,json={"plan":"duo"}).status_code,403)

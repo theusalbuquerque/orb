@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx
 import billing_api as b
+from sandbox_test_store import FakeSandboxStore
 
 class SandboxProrationTests(unittest.TestCase):
     def setUp(self):
@@ -15,10 +16,12 @@ class SandboxProrationTests(unittest.TestCase):
         cfg.start();self.addCleanup(cfg.stop)
         self.owner={"id":str(uuid.uuid4()),"developer":True}
         self.ref=str(uuid.uuid4())
-        with b._sandbox_db() as conn:
-            b._sandbox_deferred_table(conn)
-            conn.execute("INSERT INTO sandbox_deferred_renewal(ref,user_id,plan,amount_cents,first_due,checkout_id,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (self.ref,self.owner["id"],"family",2897,"2027-01-15","chk_family","review",time.time()))
+        self.store=FakeSandboxStore()
+        self.store.seed("renewal",self.owner["id"],self.ref,"family",2897,"2027-01-15",cid="chk_family",state="review")
+        durable=patch.object(b,"_billing_rpc",side_effect=self.store.__call__)
+        durable.start();self.addCleanup(durable.stop)
+        recovery=patch.object(b,"_sandbox_recover_family",AsyncMock(return_value=None))
+        recovery.start();self.addCleanup(recovery.stop)
         app=FastAPI();app.include_router(b.router);self.client=TestClient(app)
         self.path="/api/billing/sandbox/asaas/proration"
         b._sandbox_lock=asyncio.Lock()
@@ -54,8 +57,7 @@ class SandboxProrationTests(unittest.TestCase):
             event={"id":"evt_pror_paid","event":"CHECKOUT_PAID","checkout":{"id":"chk_detached","externalReference":result["checkoutRef"],"status":"PAID"}}
             self.assertEqual(self.client.post("/api/billing/webhooks/asaas",json=event).status_code,401)
             self.assertEqual(self.client.post("/api/billing/webhooks/asaas",json=event,headers={"asaas-access-token":"test-token"}).status_code,200)
-            with b._sandbox_db() as conn:
-                self.assertEqual(conn.execute("SELECT state FROM sandbox_proration").fetchone()["state"],"review")
+            self.assertEqual(self.store.rows[result["checkoutRef"]]["state"],"review")
             status=self.client.get(self.path+"/status").json()
             self.assertTrue(status["paymentVerified"])
             self.assertEqual(status["state"],"confirmed")
