@@ -54,6 +54,12 @@ async def advance(actor,operation,rpc,provider,now,*,enabled=False):
     require(row["current"] in PRICES and row["target"] in PRICES and row["current"]!=row["target"]
         and row["renewalCents"]==PRICES[row["target"]] and type(row["chargeCents"]) is int and row["chargeCents"]>=0,"QUOTE_MISMATCH")
     upgrade=PRICES[row["target"]]>PRICES[row["current"]]
+    delta=PRICES[row["target"]]-PRICES[row["current"]]
+    # The accepted quote remains the authority; these are additional catalog
+    # invariants, never a fresh price calculation after acceptance.
+    require(0<=row["chargeCents"]<=max(0,delta),"PRORATION_AMOUNT_OUT_OF_RANGE")
+    if not upgrade or (row["current"]=="individual" and row["target"]=="duo"):
+        require(row["chargeCents"]==0,"UNEXPECTED_IMMEDIATE_CHARGE")
     if row["state"] not in ("prepared","requested","verified"): return {"state":"review"}
     if row["state"]=="verified" and (not upgrade or row["upgradeApplied"]):
         return {"state":"completed" if upgrade else "scheduled"}
@@ -87,6 +93,16 @@ async def advance(actor,operation,rpc,provider,now,*,enabled=False):
         if claimed.get("won") is not True: return {"state":"review","reason":"CLAIM_LOST"}
         require(claimed.get("state")=="requested" and claimed.get("snapshot")==snap and claimed.get("revision")==row["revision"]+1,"CLAIM_MISMATCH")
         row=claimed
+        # A provider settlement may race with the database claim. Re-read the
+        # exact contract and full payment listing before the one allowed PUT.
+        fresh_sub,fresh_payments=await provider.read(contract)
+        fresh_receipt=await provider.payment(identifier(row["receipt"],"pay_"))
+        fresh_customer=validate_receipt(row,fresh_receipt,fresh_sub)
+        fresh_plan=prepare_reprice(fresh_sub,scrub(fresh_payments),contract=contract,
+            customer=fresh_customer,current=row["current"],target=row["target"],renewal=renewal,now=now)
+        require(fresh_customer==customer and encode(fresh_plan)==snap,"CONTRACT_CHANGED_BEFORE_DISPATCH")
+        if row["chargeCents"]>0:
+            validate_proration(row,await provider.payment(identifier(row["prorationPayment"],"pay_")),customer)
         try:
             await provider.update(contract,plan["payload"])
         except Exception:

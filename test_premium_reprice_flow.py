@@ -76,6 +76,42 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.paid();self.proration["status"]="REFUNDED"
         with self.assertRaises(ValueError): await self.run_step()
         self.provider.update.assert_not_awaited()
+    async def test_invoice_changes_after_claim(self):
+        self.paid()
+        original=self.call
+        async def changed(name,args):
+            result=await original(name,args)
+            if name=="orb_reprice_dispatch" and args.get("p_action")=="claim":
+                self.pending["status"]="CONFIRMED"
+                self.pending["paymentDate"]="2026-12-02"
+            return result
+        self.rpc.side_effect=changed
+        with self.assertRaises(ValueError): await self.run_step()
+        self.provider.update.assert_not_awaited()
+        self.assertEqual(self.row["state"],"requested")
+    async def test_proration_reversed_after_claim(self):
+        self.paid()
+        original=self.call
+        async def changed(name,args):
+            result=await original(name,args)
+            if name=="orb_reprice_dispatch" and args.get("p_action")=="claim":
+                self.proration["status"]="REFUNDED"
+            return result
+        self.rpc.side_effect=changed
+        with self.assertRaises(ValueError): await self.run_step()
+        self.provider.update.assert_not_awaited()
+    async def test_free_duo_upgrade_cannot_charge(self):
+        self.row.update(current="individual",target="duo",renewalCents=1197,chargeCents=100)
+        with self.assertRaises(ValueError): await self.run_step()
+        self.provider.create_proration.assert_not_awaited()
+    async def test_downgrade_cannot_charge(self):
+        self.row.update(current="family",target="duo",renewalCents=1197,chargeCents=100)
+        with self.assertRaises(ValueError): await self.run_step()
+        self.provider.create_proration.assert_not_awaited()
+    async def test_charge_cannot_exceed_full_difference(self):
+        self.row["chargeCents"]=1701
+        with self.assertRaises(ValueError): await self.run_step()
+        self.provider.create_proration.assert_not_awaited()
     async def test_gate(self):
         self.assertEqual((await self.run_step(False))["state"],"blocked")
         self.rpc.assert_not_awaited()
