@@ -2089,10 +2089,13 @@ async def _asaas_reconciliation_batch():
 
 _asaas_worker_task=None
 async def _asaas_reconciliation_loop():
-    # The worker never calls apply_paid_period or creates a charge.
+    # Settlement storage and activation are independently retryable.
+    # This loop never creates a charge.
     while True:
         try:
             await _asaas_reconciliation_batch()
+            if _asaas_activation_enabled():
+                await _asaas_activation_batch()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2104,7 +2107,7 @@ async def _start_asaas_reconciliation():
     global _asaas_worker_task
     if _asaas_production_credentials() and (_asaas_worker_task is None or _asaas_worker_task.done()):
         _asaas_worker_task=asyncio.create_task(_asaas_reconciliation_loop())
-        _billing_logger.info("Asaas receipt/lifecycle reconciliation worker started; automatic activation disabled")
+        _billing_logger.info("Asaas receipt/lifecycle reconciliation worker started; automatic activation=%s",_asaas_activation_enabled())
 
 @router.on_event("shutdown")
 async def _stop_asaas_reconciliation():
@@ -2139,6 +2142,11 @@ async def _asaas_checkout_preflight(identity, authorization):
     courtesy=await _verified_courtesy_entitlement(authorization)
     if courtesy.get("premium") is True:
         raise HTTPException(409,detail={"code":"EXISTING_PREMIUM_PLAN"})
+    await _asaas_assert_no_legacy_contract(identity, snapshot)
+    return snapshot
+
+async def _asaas_assert_no_legacy_contract(identity, snapshot):
+    actor=str(uuid.UUID(identity["id"]))
     if not MP_ACCESS_TOKEN:
         raise HTTPException(503,detail={"code":"LEGACY_PROVIDER_UNAVAILABLE"})
     # Historical paid contracts also need a paid-through check. Until migration
@@ -2169,7 +2177,7 @@ async def _asaas_checkout_preflight(identity, authorization):
                 if type(total) is not int or total<0:
                     raise ValueError("missing legacy pagination")
                 if offset>=total:
-                    return snapshot
+                    return
                 if not rows:
                     break
         raise ValueError("incomplete legacy scan")
@@ -2250,6 +2258,91 @@ async def _create_production_checkout(identity,authorization,plan):
 async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
     return await _create_production_checkout(identity,authorization,body.plan)
+
+def _asaas_activation_enabled():
+    # Production grants must not outpace the checkout cutover and canonical
+    # entitlement projection. Currently both gates are closed.
+    return _asaas_sales_enabled() and _shared_entitlements_enabled()
+
+async def _asaas_activation_identity(owner_id):
+    try:
+        actor=str(uuid.UUID(owner_id))
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            r=await client.get(SUPABASE_URL+"/auth/v1/admin/users/"+actor,
+                headers=_group_service_headers())
+        r.raise_for_status()
+        user=r.json()
+        if not isinstance(user,dict) or user.get("id")!=actor or not user.get("email_confirmed_at"):
+            raise ValueError("identity")
+        email=_payment_email(user.get("email"))
+        if not email or hmac.compare_digest(hashlib.sha256(email.encode("utf-8")).hexdigest(),DEVELOPER_EMAIL_HASH):
+            raise ValueError("ineligible identity")
+        return {"id":actor,"email":email,"developer":False}
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError):
+        raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_IDENTITY_UNAVAILABLE"}) from None
+
+async def _asaas_activate_claim(receipt):
+    if not _asaas_activation_enabled():
+        raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_DISABLED"})
+    try:
+        actor=str(uuid.UUID(receipt["ownerId"]))
+        intent_id=str(uuid.UUID(receipt["intentId"]))
+        pid=_asaas_provider_id(receipt["paymentId"])
+        sid=_asaas_provider_id(receipt["subscriptionId"])
+        if not pid or not sid or type(receipt["amountCents"]) is not int or receipt["amountCents"]<=0:
+            raise ValueError("invalid lease")
+    except (ValueError,TypeError,KeyError,AttributeError):
+        raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_INVALID_RECEIPT"}) from None
+    identity=await _asaas_activation_identity(actor)
+    snapshot=await _billing_rpc("orb_premium_v2_checkout_preflight",{"p_actor":actor})
+    if (not isinstance(snapshot,dict) or type(snapshot.get("hasCourtesy")) is not bool
+        or not isinstance(snapshot.get("legacyLinks"),list)):
+        raise HTTPException(503,detail={"code":"ASAAS_PREFLIGHT_UNAVAILABLE"})
+    if snapshot["hasCourtesy"]:
+        raise HTTPException(409,detail={"code":"EXISTING_PREMIUM_PLAN"})
+    await _asaas_assert_no_legacy_contract(identity,snapshot)
+    # Re-fetch authoritative provider objects after the legacy scan, just
+    # before committing the receipt. Neither the event payload nor a
+    # checkout callback is proof of payment.
+    payment=await _asaas_verified_object("payments",pid)
+    subscription=await _asaas_verified_object("subscriptions",sid)
+    if payment.get("id")!=pid or subscription.get("id")!=sid or subscription.get("status")!="ACTIVE":
+        raise HTTPException(409,detail={"code":"ASAAS_ACTIVATION_PROVIDER_REVIEW"})
+    intent={"id":intent_id,"amountCents":receipt["amountCents"],
+        "checkoutId":receipt.get("checkoutId"),"subscriptionId":sid}
+    fields=_verified_receipt_fields(payment,subscription,intent)
+    def parse_date(value):
+        d=datetime.fromisoformat(value.replace("Z","+00:00"))
+        if d.tzinfo is None: raise ValueError("timezone required")
+        return d
+    try:
+        if (fields["p_payment_id"]!=pid or fields["p_subscription_id"]!=sid
+            or fields["p_amount_cents"]!=receipt["amountCents"]
+            or any(parse_date(fields[field])!=parse_date(receipt[key]) for field,key in
+                (("p_period_start","periodStart"),("p_period_end","periodEnd"),("p_paid_at","paidAt")))):
+            raise ValueError("receipt changed")
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        raise HTTPException(409,detail={"code":"ASAAS_ACTIVATION_RECEIPT_CHANGED"}) from None
+    result=await _billing_rpc("orb_premium_v2_activate_receipt",{"p_payment_id":pid,"p_actor":actor})
+    if not isinstance(result,dict) or not (result.get("applied") is True or result.get("duplicate") is True):
+        raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_INVALID_RESPONSE"})
+    return result
+
+async def _asaas_activation_batch():
+    if not _asaas_activation_enabled():
+        return {"claimed":0,"applied":0,"enabled":False}
+    batch=await _billing_rpc("orb_premium_v2_claim_activation",{"p_limit":1})
+    if not isinstance(batch,list) or len(batch)>1:
+        raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_INVALID_BATCH"})
+    applied=0
+    for receipt in batch:
+        try:
+            result=await _asaas_activate_claim(receipt)
+            if result.get("applied") or result.get("duplicate"):
+                applied+=1
+        except HTTPException as exc:
+            _billing_logger.warning("Asaas paid receipt activation deferred HTTP=%s",exc.status_code)
+    return {"claimed":len(batch),"applied":applied,"enabled":True}
 
 @router.get("/premium/payment-options")
 async def premium_payment_options():
