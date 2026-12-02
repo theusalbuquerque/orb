@@ -1547,7 +1547,8 @@ async def _verified_shared_entitlement(identity):
     return {"userId":actor,"premium":True,"status":"active","developer":False,
         "premiumPlan":"monthly","premiumSource":"billing","provider":"asaas",
         "groupSubscriptionId":gid,"planTier":tier,"planSeats":raw["seats"],"planRole":role,
-        "billingActive":recurring,"amount":cents/100 if owner else 0.0,"currency":"BRL",
+        "billingActive":recurring,"cancelAtPeriodEnd":raw["status"]=="cancel_at_end",
+        "amount":cents/100 if owner else 0.0,"currency":"BRL",
         "contractedAmount":cents/100 if owner else 0.0,"contractedInterval":"monthly" if owner else None,
         "nextRenewalAt":end.isoformat() if recurring else None,
         "premiumExpiresAt":end.isoformat(),"checkoutRef":None}
@@ -2013,6 +2014,17 @@ def _premium_payment_policy():
         "cutoverActive": False,
         "currentNewSubscriptionProvider": "mercadopago",
         "sharedProductionEnabled": False,
+        "cancellation": {
+            "scope": "asaas",
+            "ordinaryCancellation": "stop_renewal_keep_paid_period",
+            "ordinaryCancellationAutomaticRefund": False,
+            "legalWithdrawalDays": 7,
+            "legalWithdrawalRefund": "statutory_right",
+            "otherStatutoryRefundsPreserved": True,
+            "refundRequestHandling": "support_review",
+            "providerReversalHandling": "verified_financial_event",
+            "legacyPaidPeriodPreservationVerified": False
+        },
         "migration": {
             "requiresVerifiedNewAuthorization": True,
             "preservePaidPeriod": True,
@@ -2804,7 +2816,9 @@ async def _cancel_asaas_for_identity(identity):
                 "amount":0.0,"premiumExpiresAt":None}
         # Existing Android clients expect "canceled" as the command result;
         # the separate GET /subscription still reports active paid access.
-        return {**state,"status":"canceled","billingActive":False,"nextRenewalAt":None}
+        return {**state,"status":"canceled","billingActive":False,"nextRenewalAt":None,
+            "cancelAtPeriodEnd":state.get("premium") is True,
+            "automaticRefund":False,"cancellationMode":"stop_renewal_keep_paid_period"}
 
 @router.post("/subscription/cancel")
 async def subscription_cancel(authorization: str | None = Header(default=None)):
