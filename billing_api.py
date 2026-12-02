@@ -3437,7 +3437,15 @@ async def _retirement_fixture_status(uid,slot):
         r.raise_for_status()
         sub=r.json()
         if sub.get("id")!=sid or sub.get("externalReference")!=ref:
-            return {"slot":slot,"evidence":"fixture_reference_mismatch"}
+            # Diagnose propagation without exposing provider identifiers.
+            return {"slot":slot,"evidence":"fixture_reference_mismatch",
+                "subscriptionIdMatches":sub.get("id")==sid,
+                "subscriptionReferencePresent":bool(sub.get("externalReference")),
+                "subscriptionReferenceMatches":sub.get("externalReference")==ref,
+                "paymentReferenceMatches":all(p.get("externalReference")==ref for p in payments),
+                "paymentReferencePresent":all(bool(p.get("externalReference")) for p in payments),
+                "customerMatches":bool(sub.get("customer")) and all(p.get("customer")==sub.get("customer") for p in payments),
+                "linkedPaymentCount":len(payments)}
         due=min(p["dueDate"] for p in payments)
         all_payments=await _sandbox_list_records(client,"subscriptions/"+sid+"/payments",{})
         plan="duo" if slot=="old" else "family"
