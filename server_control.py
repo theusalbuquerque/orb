@@ -93,7 +93,7 @@ def _resolve_entitlement(
         "premium": bool(billing.get("premium", False)),
         "plan": billing.get("plan"),
         "source": "billing",
-        "expiresAt": None,
+        "expiresAt": billing.get("expiresAt"),
         "renewsAt": billing.get("renewsAt"),
         "updatedAt": billing.get("updatedAt"),
     }
@@ -185,6 +185,7 @@ async def bootstrap(authorization: str | None = Header(default=None)):
                 "plan": subscription.get("premiumPlan"),
                 "updatedAt": subscription.get("updatedAt"),
                 "renewsAt": subscription.get("nextRenewalAt"),
+                "expiresAt": subscription.get("premiumExpiresAt") if subscription.get("provider")=="asaas" else None,
             }
             return {
                 "schemaVersion": 1,

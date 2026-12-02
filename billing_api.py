@@ -1510,6 +1510,48 @@ async def _next_renewal_for_account(identity: dict[str, Any]) -> str | None:
         return None
 
 
+def _shared_entitlements_enabled():
+    # Do not enable before cancellation, reversal, checkout cutover and legacy
+    # conflict checks are implemented. Not a client-controlled setting.
+    return False
+
+async def _verified_shared_entitlement(identity):
+    actor=str(uuid.UUID(identity["id"]))
+    raw=await _billing_rpc("orb_premium_v2_paid_entitlement",{"p_actor":actor})
+    if raw is None:
+        return None
+    try:
+        if not isinstance(raw,dict) or raw["userId"]!=actor or raw["provider"]!="asaas":
+            raise ValueError("identity/provider")
+        tier=raw["tier"]
+        if tier not in ("individual","duo","family") or type(raw["seats"]) is not int or raw["seats"]!={"individual":1,"duo":2,"family":7}[tier]:
+            raise ValueError("tier")
+        role=raw["role"]
+        if role not in ("owner","member") or (tier=="individual" and role!="owner"):
+            raise ValueError("role")
+        if raw["status"] not in ("active","cancel_at_end"):
+            raise ValueError("status")
+        end=datetime.fromisoformat(raw["validUntil"].replace("Z","+00:00"))
+        if end.tzinfo is None:
+            raise ValueError("expiry")
+        if end<=datetime.now(timezone.utc):
+            return None
+        cents=raw["amountCents"]
+        if type(cents) is not int or cents<=0:
+            raise ValueError("amount")
+        gid=str(uuid.UUID(raw["subscriptionId"]))
+    except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
+        raise HTTPException(503,detail={"code":"PREMIUM_GROUP_INVALID_ENTITLEMENT"}) from None
+    owner=role=="owner"
+    recurring=owner and raw["status"]=="active"
+    return {"userId":actor,"premium":True,"status":"active","developer":False,
+        "premiumPlan":"monthly","premiumSource":"billing","provider":"asaas",
+        "groupSubscriptionId":gid,"planTier":tier,"planSeats":raw["seats"],"planRole":role,
+        "billingActive":recurring,"amount":cents/100 if owner else 0.0,"currency":"BRL",
+        "contractedAmount":cents/100 if owner else 0.0,"contractedInterval":"monthly" if owner else None,
+        "nextRenewalAt":end.isoformat() if recurring else None,
+        "premiumExpiresAt":end.isoformat(),"checkoutRef":None}
+
 async def subscription_for_identity(
     identity: dict[str, Any],
     authorization: str | None,
@@ -1530,6 +1572,11 @@ async def subscription_for_identity(
     # Never make its recognition depend on Mercado Pago availability.
     if courtesy["premium"]:
         return _subscription_state(identity, courtesy)
+
+    if _shared_entitlements_enabled():
+        shared=await _verified_shared_entitlement(identity)
+        if shared is not None:
+            return shared
 
     await _reconcile_mp_account(identity)
     if not _subscription_state(identity)["premium"]:
