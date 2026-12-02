@@ -2098,6 +2098,58 @@ async def _asaas_production_webhook_configuration():
     except (httpx.HTTPError,ValueError,AttributeError,TypeError):
         return {"status":"unavailable"}
 
+async def _repair_production_webhook():
+    # Explicit maintenance only; no checkout, subscription or payment writes.
+    if (os.getenv("ORB_ASAAS_WEBHOOK_MAINTENANCE")!="REPAIR_EXISTING_ORB_HOOK"
+        or _asaas_sales_enabled() or _asaas_pilot_owner()):
+        return "disabled"
+    creds=_asaas_production_credentials()
+    if not creds or await _asaas_production_probe()!="APPROVED":
+        return "account_not_ready"
+    expected="https://orb-4mrh.onrender.com/api/billing/webhooks/asaas-production"
+    if PUBLIC_BASE_URL.rstrip("/")+"/api/billing/webhooks/asaas-production"!=expected:
+        return "unexpected_url"
+    required=(_ASAAS_SETTLEMENT_EVENTS | _ASAAS_REVERSAL_EVENTS |
+              _ASAAS_SUBSCRIPTION_STOP_EVENTS | {"PAYMENT_OVERDUE","CHECKOUT_PAID"})
+    headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            r=await client.get(ASAAS_PRODUCTION_URL+"/webhooks",params={"offset":0,"limit":100},headers=headers)
+            r.raise_for_status()
+            data=r.json()
+            hooks=data.get("data")
+            if not isinstance(hooks,list) or data.get("hasMore") is True:
+                return "incomplete_listing"
+            matches=[h for h in hooks if isinstance(h,dict) and h.get("url")==expected]
+            if len(matches)!=1:
+                return "ambiguous_hook"
+            h=matches[0]
+            hook_id=_asaas_provider_id(h.get("id"))
+            events=h.get("events")
+            if (not hook_id or h.get("enabled") is not True or h.get("interrupted") is not False
+                or not isinstance(events,list) or not all(isinstance(e,str) for e in events)):
+                return "hook_review"
+            missing=required-set(events)
+            if not missing:
+                return "events_already_complete"
+            # Preserve all existing settings and events; reuse the existing
+            # receiver secret, not the API key. No secrets enter logs.
+            r=await client.put(ASAAS_PRODUCTION_URL+"/webhooks/"+hook_id,
+                headers=headers,json={"events":sorted(set(events)|required),"authToken":creds[1]})
+            if r.status_code!=200:
+                return "provider_rejected_"+str(r.status_code)
+            saved=r.json()
+            if not isinstance(saved,dict) or saved.get("id")!=hook_id:
+                return "update_review"
+        result=await _asaas_production_webhook_configuration()
+        if (result.get("status")=="found" and result.get("matches")==1
+            and result.get("enabled") is True and result.get("interrupted") is False
+            and result.get("missingEvents")==[] and result.get("tokenMatches") is not False):
+            return "events_verified_token_configured_delivery_pending"
+        return "readback_review"
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError):
+        return "maintenance_review"
+
 _production_startup_checked = False
 @router.on_event("startup")
 async def _asaas_production_startup_check():
@@ -2113,6 +2165,11 @@ async def _asaas_production_startup_check():
         detail=exc.detail if isinstance(exc.detail,dict) else {}
         log.warning("Asaas production probe failed HTTP=%s providerHTTP=%s",exc.status_code,detail.get("providerStatus"))
         return
+    if os.getenv("ORB_ASAAS_WEBHOOK_MAINTENANCE")=="REPAIR_EXISTING_ORB_HOOK":
+        try:
+            log.info("Asaas production webhook maintenance=%s",await _repair_production_webhook())
+        except Exception as exc:
+            log.warning("Asaas production webhook maintenance failed type=%s",type(exc).__name__)
     result=await _asaas_production_webhook_configuration()
     log.info("Asaas production webhook configuration=%s",result)
     try:
