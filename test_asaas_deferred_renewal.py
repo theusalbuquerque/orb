@@ -57,6 +57,12 @@ class DeferredRenewalTests(unittest.TestCase):
             self.assertEqual(result.status_code,200,result.text)
             self.assertEqual(result.json()["evidence"],"awaiting_provider_records")
             self.assertFalse(result.json()["authorizationVerified"])
+            recovered=self.client.get(self.path+"/status")
+            self.assertEqual(recovered.status_code,200,recovered.text)
+            self.assertEqual(recovered.json()["checkoutRef"],data["checkoutRef"])
+            with patch.object(b,"_verified_identity",AsyncMock(return_value={"id":str(uuid.uuid4()),"developer":True})):
+                self.assertEqual(self.client.get(self.path+"/status").status_code,404)
+                self.assertEqual(self.client.get(self.path+"/status",params={"checkout_ref":data["checkoutRef"]}).status_code,404)
             self.assertEqual(upstream.get.call_args.args[0],b.ASAAS_SANDBOX_URL+"/payments")
         self.assertFalse(self.db.exists())
     def test_owner_and_environment_required(self):

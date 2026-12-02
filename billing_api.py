@@ -3233,7 +3233,7 @@ def _sandbox_deferred_evidence(row,payments,subscription):
         return {"evidence":"provider_mismatch_review","prematureCharge":None,"recurrenceObserved":False}
 
 @router.get("/sandbox/asaas/deferred-renewal/status")
-async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID,authorization:str|None=Header(default=None)):
+async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID|None=None,authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
     if not identity.get("developer"):
         raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
@@ -3242,7 +3242,10 @@ async def sandbox_deferred_renewal_status(checkout_ref:uuid.UUID,authorization:s
     uid=str(uuid.UUID(identity["id"]))
     with _sandbox_db() as conn:
         _sandbox_deferred_table(conn)
-        item=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE ref=? AND user_id=?",(str(checkout_ref),uid)).fetchone()
+        if checkout_ref is None:
+            item=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE user_id=? ORDER BY created_at DESC LIMIT 1",(uid,)).fetchone()
+        else:
+            item=conn.execute("SELECT * FROM sandbox_deferred_renewal WHERE ref=? AND user_id=?",(str(checkout_ref),uid)).fetchone()
     if item is None:
         raise HTTPException(404,detail={"code":"ASAAS_SANDBOX_NOT_FOUND"})
     result=_sandbox_deferred_response(item)
