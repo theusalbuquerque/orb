@@ -70,6 +70,32 @@ class SandboxIsolation(unittest.TestCase):
         self.assertEqual([p["seats"] for p in data["sandboxTiers"]],[1,2,7])
         r=self.client.post("/api/billing/checkout/mercadopago",json={"customer_ref":"test-account","email":"owner@example.test","plan":"yearly"})
         self.assertEqual(r.status_code,409)
+    def test_payment_policy_is_not_a_live_cutover(self):
+        r=self.client.get("/api/billing/premium/payment-options")
+        self.assertEqual(r.status_code,200)
+        policy=r.json()
+        self.assertEqual(policy["newSubscriptionProvider"],"asaas")
+        self.assertEqual(policy["planChangeProvider"],"asaas")
+        self.assertEqual(policy["legacyRenewalProvider"],"mercadopago")
+        self.assertTrue(policy["legacyRenewalsPreserved"])
+        self.assertFalse(policy["customerChoosesProvider"])
+        self.assertFalse(policy["cutoverActive"])
+        self.assertFalse(policy["sharedProductionEnabled"])
+        self.assertEqual(policy["currentNewSubscriptionProvider"],"mercadopago")
+        self.assertEqual(policy["migration"]["individualToDuoImmediateChargeCents"],0)
+        self.assertTrue(all(not m["productionEnabled"] for m in policy["methods"]))
+    def test_group_snapshot_uses_verified_actor(self):
+        import uuid
+        actor=str(uuid.uuid4())
+        client=AsyncMock()
+        client.__aenter__.return_value=client
+        client.post.return_value=httpx.Response(200,json={"group":None,"invites":[]},request=httpx.Request("POST","https://example.test/rest/v1/rpc/orb_premium_v2_snapshot"))
+        with patch.object(b,"_verified_identity",AsyncMock(return_value={"id":actor})),patch.object(b,"_group_service_headers",return_value={"apikey":"test"}),patch.object(b.httpx,"AsyncClient",return_value=client):
+            r=self.client.get("/api/billing/premium/group",params={"actor":"untrusted"})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.json()["userId"],actor)
+            self.assertFalse(r.json()["managementEnabled"])
+            self.assertEqual(client.post.call_args.kwargs["json"],{"p_actor":actor})
     def test_legacy_endpoint_blocked(self):
         r=self.client.post('/api/billing/checkout/asaas',json={'customer_ref':'test-account','email':'owner@example.test','plan':'monthly'})
         self.assertEqual(r.status_code,403,r.text)

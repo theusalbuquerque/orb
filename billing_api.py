@@ -1547,6 +1547,82 @@ CHECKOUT_BUDGET_SECONDS = 35.0
 _checkout_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
+# Additive read-only group projection. Do not grant production benefits from
+# this staging model until verified payment reconciliation is implemented.
+def _group_service_headers():
+    key = (os.getenv("ORB_PREMIUM_SUPABASE_SERVICE_KEY") or
+           os.getenv("SUPABASE_SERVICE_ROLE_KEY") or
+           os.getenv("SUPABASE_SECRET_KEY") or
+           os.getenv("ORB_SENSE_SUPABASE_SERVICE_KEY") or "").strip()
+    if not key:
+        raise HTTPException(503, detail={"code": "PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
+    headers = {"apikey": key, "Accept": "application/json"}
+    if not key.startswith("sb_secret_"):
+        headers["Authorization"] = "Bearer " + key
+    return headers
+
+async def _group_snapshot_for_actor(actor: str):
+    try:
+        actor = str(uuid.UUID(actor))
+    except (ValueError, TypeError):
+        raise HTTPException(401, detail={"code": "INVALID_ACCOUNT"}) from None
+    headers = _group_service_headers()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=3.0)) as client:
+            response = await client.post(
+                SUPABASE_URL + "/rest/v1/rpc/orb_premium_v2_snapshot",
+                headers=headers, json={"p_actor": actor})
+        response.raise_for_status()
+        value = response.json()
+        if not isinstance(value, dict) or not isinstance(value.get("invites"), list):
+            raise ValueError("Invalid group snapshot")
+        return {"userId": actor, "group": value.get("group"),
+                "invites": value["invites"], "managementEnabled": False}
+    except (httpx.HTTPError, ValueError, TypeError):
+        raise HTTPException(503, detail={"code": "PREMIUM_GROUP_STORAGE_UNAVAILABLE"}) from None
+
+@router.get("/premium/group")
+async def premium_group_snapshot(authorization: str | None = Header(default=None)):
+    identity = await _verified_identity(authorization, allow_local=True)
+    return await _group_snapshot_for_actor(identity["id"])
+
+def _premium_payment_policy():
+    # Target routing policy, NOT a production activation switch. Existing
+    # checkout continues until the Asaas production integration is certified.
+    return {
+        "newSubscriptionProvider": "asaas",
+        "planChangeProvider": "asaas",
+        "legacyRenewalProvider": "mercadopago",
+        "legacyRenewalsPreserved": True,
+        "customerChoosesProvider": False,
+        "customerChoosesPaymentMethod": True,
+        "asaasProductionReady": False,
+        "cutoverActive": False,
+        "currentNewSubscriptionProvider": "mercadopago",
+        "sharedProductionEnabled": False,
+        "migration": {
+            "requiresVerifiedNewAuthorization": True,
+            "preservePaidPeriod": True,
+            "preventOverlappingRenewals": True,
+            "individualToDuoImmediateChargeCents": 0,
+            "familyUpgradeProration": "paid_cycle_credit",
+            "downgradeEffective": "next_renewal"
+        },
+        "methods": [
+            {"id": "credit_card", "provider": "asaas", "renewal": "automatic",
+             "productionEnabled": False, "sandboxEnabled": _asaas_sandbox_ready()},
+            {"id": "pix_automatic", "provider": "asaas", "renewal": "automatic",
+             "productionEnabled": False, "sandboxEnabled": False},
+            {"id": "pix", "provider": "asaas", "renewal": "manual",
+             "productionEnabled": False, "sandboxEnabled": False}
+        ]
+    }
+
+@router.get("/premium/payment-options")
+async def premium_payment_options():
+    return _premium_payment_policy()
+
+
 @router.get("/subscription")
 async def subscription(authorization: str | None = Header(default=None)):
     try:
@@ -1690,6 +1766,7 @@ async def providers():
             ],
             "sharedProductionEnabled": False,
         },
+        "paymentPolicy": _premium_payment_policy(),
         "runtime": {
             "gitCommit": os.getenv("RENDER_GIT_COMMIT", "").strip() or None,
         },
