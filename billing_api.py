@@ -2117,6 +2117,140 @@ async def _stop_asaas_reconciliation():
             pass
         _asaas_worker_task=None
 
+def _asaas_sales_enabled():
+    # Deliberate deployment gate: cannot be toggled by an app or env typo.
+    # Automatic activation, provider cancellation and client checkout flow must
+    # be certified together before enabling paid traffic.
+    return False
+
+class AsaasProductionCheckoutRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    plan: Literal["individual","duo","family"]
+
+async def _asaas_checkout_preflight(identity, authorization):
+    if identity.get("developer"):
+        raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    actor=str(uuid.UUID(identity["id"]))
+    snapshot=await _billing_rpc("orb_premium_v2_checkout_preflight",{"p_actor":actor})
+    if not isinstance(snapshot,dict) or type(snapshot.get("hasMembership")) is not bool or type(snapshot.get("hasCourtesy")) is not bool or not isinstance(snapshot.get("legacyLinks"),list):
+        raise HTTPException(503,detail={"code":"ASAAS_PREFLIGHT_UNAVAILABLE"})
+    if snapshot["hasMembership"] or snapshot["hasCourtesy"]:
+        raise HTTPException(409,detail={"code":"EXISTING_PREMIUM_PLAN"})
+    courtesy=await _verified_courtesy_entitlement(authorization)
+    if courtesy.get("premium") is True:
+        raise HTTPException(409,detail={"code":"EXISTING_PREMIUM_PLAN"})
+    if not MP_ACCESS_TOKEN:
+        raise HTTPException(503,detail={"code":"LEGACY_PROVIDER_UNAVAILABLE"})
+    # Historical paid contracts also need a paid-through check. Until migration
+    # is implemented, conservatively reserve all previously linked accounts for
+    # review rather than sell a second subscription.
+    if snapshot["legacyLinks"] or any(row["provider"]=="mercadopago" for row in _account_rows(identity)):
+        raise HTTPException(409,detail={"code":"LEGACY_CONTRACT_REVIEW_REQUIRED"})
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
+            offset=0
+            for _ in range(10):
+                response=await client.get(MP_API+"/preapproval/search",
+                    headers={"Authorization":"Bearer "+MP_ACCESS_TOKEN},
+                    params={"payer_email":identity["email"],"limit":20,"offset":offset})
+                response.raise_for_status()
+                data=response.json()
+                rows=data.get("results")
+                if not isinstance(rows,list) or any(not isinstance(row,dict) for row in rows):
+                    raise ValueError("invalid legacy page")
+                # Unknown product label is treated as a conflict; do not rely on
+                # email alone to grant entitlement, only to block a risky purchase.
+                if any(not row.get("reason") or "orb premium" in str(row["reason"]).casefold() or
+                    _orb_signed_ref_owner(str(row.get("external_reference") or ""))==actor for row in rows):
+                    raise HTTPException(409,detail={"code":"LEGACY_CONTRACT_REVIEW_REQUIRED"})
+                offset+=len(rows)
+                paging=data.get("paging")
+                total=paging.get("total") if isinstance(paging,dict) else None
+                if type(total) is not int or total<0:
+                    raise ValueError("missing legacy pagination")
+                if offset>=total:
+                    return snapshot
+                if not rows:
+                    break
+        raise ValueError("incomplete legacy scan")
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError):
+        raise HTTPException(503,detail={"code":"LEGACY_PROVIDER_VERIFICATION_UNAVAILABLE"}) from None
+
+def _asaas_checkout_payload(intent_id,tier):
+    from datetime import timedelta
+    plan=_sandbox_tier(tier)
+    # Same canonical monthly catalog as the isolated checkout; amount from the
+    # server catalog, not the Android request.
+    return {"billingTypes":["CREDIT_CARD"],"chargeTypes":["RECURRENT"],
+        "minutesToExpire":60,"externalReference":intent_id,
+        "callback":{k:PUBLIC_BASE_URL+"/api/billing/return/asaas-production?result="+v for k,v in
+            (("successUrl","success"),("cancelUrl","cancel"),("expiredUrl","expired"))},
+        "items":[{"name":"Orb Premium "+plan["name"],"description":str(plan["seats"])+" conta(s) - mensal",
+            "quantity":1,"value":plan["cents"]/100}],
+        "subscription":{"cycle":"MONTHLY","nextDueDate":datetime.now(timezone(timedelta(hours=-3))).strftime("%Y-%m-%d %H:%M:%S")}}
+
+def _production_checkout_response(actor,intent_id,checkout_id,plan):
+    tier=_sandbox_tier(plan)
+    return {"userId":actor,"checkoutRef":intent_id,"checkoutUrl":"https://asaas.com/checkoutSession/show?id="+quote(checkout_id,safe=""),
+        "status":"pending","provider":"asaas","planTier":plan,"amount":tier["cents"]/100,
+        "currency":"BRL","requiresConfirmation":False}
+
+async def _create_production_checkout(identity,authorization,plan):
+    if not _asaas_sales_enabled():
+        raise HTTPException(503,detail={"code":"ASAAS_SALES_DISABLED"})
+    creds=_asaas_production_credentials()
+    if not creds:
+        raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
+    actor=str(uuid.UUID(identity["id"]))
+    async with _checkout_locks.setdefault(actor,asyncio.Lock()):
+        await _asaas_checkout_preflight(identity,authorization)
+        reservation=await _billing_rpc("orb_premium_v2_reserve_checkout",
+            {"p_actor":actor,"p_tier":plan,"p_environment":"production"})
+        try:
+            if not isinstance(reservation,dict) or reservation.get("amountCents")!=_sandbox_tier(plan)["cents"]:
+                raise ValueError("reservation")
+            intent_id=str(uuid.UUID(reservation["id"]))
+            created=reservation["created"]
+            if type(created) is not bool:
+                raise ValueError("created")
+        except (ValueError,TypeError,KeyError,AttributeError):
+            raise HTTPException(503,detail={"code":"ASAAS_RESERVATION_INVALID"}) from None
+        if not created:
+            # Never blindly recreate an ambiguous checkout. A verified existing
+            # checkout may be reused only while its original time window is open.
+            checkout_id=_asaas_provider_id(reservation.get("checkoutId"))
+            try:
+                from datetime import timedelta
+                when=datetime.fromisoformat(reservation["createdAt"].replace("Z","+00:00"))
+                recent=when.tzinfo is not None and timedelta(0)<=datetime.now(timezone.utc)-when<timedelta(minutes=55)
+            except (ValueError,TypeError,KeyError,AttributeError):
+                recent=False
+            if reservation.get("state")=="created" and checkout_id and recent:
+                return _production_checkout_response(actor,intent_id,checkout_id,plan)
+            raise HTTPException(409,detail={"code":"ASAAS_CHECKOUT_REVIEW_REQUIRED"})
+        try:
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                response=await client.post(ASAAS_PRODUCTION_URL+"/checkouts",
+                    json=_asaas_checkout_payload(intent_id,plan),
+                    headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"})
+            response.raise_for_status()
+            checkout_id=_asaas_provider_id(response.json().get("id"))
+            if not checkout_id:
+                raise ValueError("missing id")
+        except (httpx.HTTPError,ValueError,TypeError,AttributeError):
+            # Reservation intentionally survives transport/response ambiguity.
+            raise HTTPException(503,detail={"code":"ASAAS_CHECKOUT_REVIEW_REQUIRED"}) from None
+        bound=await _billing_rpc("orb_premium_v2_bind_checkout",{"p_actor":actor,"p_intent":intent_id,
+            "p_environment":"production","p_checkout_id":checkout_id})
+        if not isinstance(bound,dict) or bound.get("id")!=intent_id or bound.get("checkoutId")!=checkout_id or bound.get("state")!="created":
+            raise HTTPException(503,detail={"code":"ASAAS_CHECKOUT_LINK_FAILED"})
+        return _production_checkout_response(actor,intent_id,checkout_id,plan)
+
+@router.post("/premium/asaas/checkout")
+async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    return await _create_production_checkout(identity,authorization,body.plan)
+
 @router.get("/premium/payment-options")
 async def premium_payment_options():
     return _premium_payment_policy()
@@ -2147,6 +2281,8 @@ async def subscription_checkout(body: SubscriptionCheckoutRequest, authorization
 
 
 async def _checkout_for_identity(body: SubscriptionCheckoutRequest, identity: dict[str, Any], authorization: str | None):
+    if _asaas_sales_enabled():
+        raise HTTPException(409,detail={"code":"USE_ASAAS_CHECKOUT"})
     courtesy = await _verified_courtesy_entitlement(authorization)
     if courtesy["premium"] and not identity["developer"]:
         raise HTTPException(status_code=409, detail="Orb Premium is already active for this account")
@@ -2790,6 +2926,9 @@ async def asaas_webhook(request: Request, asaas_access_token: str | None = Heade
 async def billing_return(provider: str, result: str | None = None):
     if provider == "asaas-sandbox":
         return {"sandbox": True, "message": "Retorne ao Orb e consulte o estado do teste. O redirecionamento nao confirma pagamento."}
+    if provider == "asaas-production":
+        return {"ok":True,"provider":"asaas","result":result or "returned",
+            "message":"Retorne ao Orb e consulte o status da assinatura. O retorno nao confirma pagamento."}
     return {
         "ok": True,
         "provider": provider,
