@@ -3418,6 +3418,15 @@ async def _retirement_fixture_status(uid,slot):
             candidates=await _sandbox_list_records(client,"payments",{"externalReference":ref})
             payments=[p for p in candidates if p.get("checkoutSession")==cid]
         if not payments:
+            # Recover by the exact checkout ID, never by price/date alone.
+            from datetime import timedelta
+            today=datetime.now(timezone.utc).date()
+            candidates=await _sandbox_list_records(client,"payments",{
+                "billingType":"CREDIT_CARD",
+                "dueDate[ge]":(today-timedelta(days=1)).isoformat(),
+                "dueDate[le]":(today+timedelta(days=15)).isoformat()})
+            payments=[p for p in candidates if p.get("checkoutSession")==cid]
+        if not payments:
             return {"slot":slot,"evidence":"awaiting_provider_records"}
         if any(p.get("checkoutSession")!=cid for p in payments):
             raise ValueError("checkout mismatch")
