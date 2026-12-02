@@ -2074,7 +2074,7 @@ async def _asaas_production_webhook_configuration():
         return {"status":"not_configured"}
     expected = PUBLIC_BASE_URL.rstrip("/") + "/api/billing/webhooks/asaas-production"
     required = (_ASAAS_SETTLEMENT_EVENTS | _ASAAS_REVERSAL_EVENTS |
-                _ASAAS_SUBSCRIPTION_STOP_EVENTS | {"PAYMENT_OVERDUE","CHECKOUT_PAID"})
+                _ASAAS_SUBSCRIPTION_STOP_EVENTS | {"PAYMENT_OVERDUE","CHECKOUT_PAID","CHECKOUT_CREATED"})
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
             r = await client.get(ASAAS_PRODUCTION_URL+"/webhooks",
@@ -2110,7 +2110,7 @@ async def _repair_production_webhook():
     if PUBLIC_BASE_URL.rstrip("/")+"/api/billing/webhooks/asaas-production"!=expected:
         return "unexpected_url"
     required=(_ASAAS_SETTLEMENT_EVENTS | _ASAAS_REVERSAL_EVENTS |
-              _ASAAS_SUBSCRIPTION_STOP_EVENTS | {"PAYMENT_OVERDUE","CHECKOUT_PAID"})
+              _ASAAS_SUBSCRIPTION_STOP_EVENTS | {"PAYMENT_OVERDUE","CHECKOUT_PAID","CHECKOUT_CREATED"})
     headers={"access_token":creds[0],"User-Agent":"OrbMusic/1.9.0","Accept":"application/json"}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
@@ -2621,16 +2621,28 @@ def _production_checkout_response(actor,intent_id,checkout_id,plan):
         "currency":"BRL","requiresConfirmation":False}
 
 async def _require_pilot_readiness():
-    # Read-only gate before reserving a checkout. Unknown or masked token
-    # evidence must be reviewed, never treated as a successful match.
+    # Asaas hides authToken in subsequent GETs. Unknown token evidence permits
+    # only an unpaid checkout reservation, never publication of its payment URL.
+    # _checkout_response_after_delivery requires authenticated matching delivery.
     if await _asaas_production_probe()!="APPROVED":
         raise HTTPException(503,detail={"code":"ASAAS_PILOT_ACCOUNT_NOT_APPROVED"})
     hook=await _asaas_production_webhook_configuration()
     if not (isinstance(hook,dict) and hook.get("status")=="found"
         and hook.get("matches")==1 and hook.get("enabled") is True
-        and hook.get("interrupted") is False and hook.get("tokenMatches") is True
+        and hook.get("interrupted") is False and "tokenMatches" in hook
+        and (hook["tokenMatches"] is True or hook["tokenMatches"] is None)
         and hook.get("missingEvents")==[]):
         raise HTTPException(503,detail={"code":"ASAAS_PILOT_WEBHOOK_REVIEW_REQUIRED"})
+
+async def _checkout_response_after_delivery(actor,intent_id,checkout_id,plan):
+    if not _asaas_sales_enabled():
+        # A provider-created checkout is not a charge. Never expose its URL
+        # until the exact authenticated CHECKOUT_CREATED delivery is durable.
+        delivered=await _billing_rpc("orb_premium_v2_pilot_checkout_delivery",
+            {"p_actor":actor,"p_intent":intent_id,"p_checkout_id":checkout_id})
+        if delivered is not True:
+            raise HTTPException(409,detail={"code":"ASAAS_PILOT_WEBHOOK_PENDING"})
+    return _production_checkout_response(actor,intent_id,checkout_id,plan)
 
 async def _create_production_checkout(identity,authorization,plan):
     if not _asaas_sales_enabled() and not _asaas_pilot_checkout_enabled(identity,plan):
@@ -2665,7 +2677,7 @@ async def _create_production_checkout(identity,authorization,plan):
             except (ValueError,TypeError,KeyError,AttributeError):
                 recent=False
             if reservation.get("state")=="created" and checkout_id and recent:
-                return _production_checkout_response(actor,intent_id,checkout_id,plan)
+                return await _checkout_response_after_delivery(actor,intent_id,checkout_id,plan)
             raise HTTPException(409,detail={"code":"ASAAS_CHECKOUT_REVIEW_REQUIRED"})
         try:
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
@@ -2683,7 +2695,7 @@ async def _create_production_checkout(identity,authorization,plan):
             "p_environment":"production","p_checkout_id":checkout_id})
         if not isinstance(bound,dict) or bound.get("id")!=intent_id or bound.get("checkoutId")!=checkout_id or bound.get("state")!="created":
             raise HTTPException(503,detail={"code":"ASAAS_CHECKOUT_LINK_FAILED"})
-        return _production_checkout_response(actor,intent_id,checkout_id,plan)
+        return await _checkout_response_after_delivery(actor,intent_id,checkout_id,plan)
 
 @router.post("/premium/asaas/checkout")
 async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authorization:str|None=Header(default=None)):
