@@ -3468,7 +3468,13 @@ async def sandbox_retirement_readiness(authorization:str|None=Header(default=Non
                 raise ValueError("invalid provider response")
     except (httpx.HTTPError,ValueError,AttributeError,TypeError):
         raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_RETIREMENT_PROBE_FAILED"}) from None
-    return {"sandbox":True,"providerReachable":True,"fixtureProvisioned":False,
+    uid=str(uuid.UUID(identity["id"]))
+    try:
+        fixtures=[await _retirement_fixture_status(uid,slot) for slot in ("old","new")]
+    except (httpx.HTTPError,ValueError,TypeError,KeyError,AttributeError):
+        fixtures=[{"evidence":"fixture_status_review_required"}]
+    logging.getLogger("uvicorn.error").info("Asaas retirement fixture assessment=%s",fixtures)
+    return {"sandbox":True,"providerReachable":True,"fixtures":fixtures,"fixtureProvisioned":False,
         "executionEnabled":False,"authorizationVerified":False,
         "reason":"DISPOSABLE_FIXTURE_REQUIRED"}
 
