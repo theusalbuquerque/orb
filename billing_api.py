@@ -1847,7 +1847,15 @@ async def premium_plan_change_quote(body:PremiumPlanChangeQuoteRequest,authoriza
         or value.get("requiresVerifiedAuthorization") is not True
         or (body.prepare and not value.get("quoteId"))):
         raise HTTPException(503,detail={"code":"PREMIUM_PLAN_QUOTE_UNAVAILABLE"})
-    return {"userId":actor,**value,"executionEnabled":False,"draftOnly":True}
+    # Never display a charge inconsistent with the published commercial policy.
+    current=SANDBOX_TIERS[value["fromTier"]]
+    target=SANDBOX_TIERS[body.targetPlan]
+    charge=value["chargeNowCents"]
+    if (body.targetPlan!="family" and charge!=0
+        or target["seats"]<current["seats"] and charge!=0
+        or charge>target["cents"]):
+        raise HTTPException(503,detail={"code":"PREMIUM_PLAN_QUOTE_UNAVAILABLE"})
+    return {**value,"userId":actor,"executionEnabled":False,"draftOnly":True}
 
 async def _reprice_provider_payments(contract):
     creds=_asaas_production_credentials()
@@ -2726,6 +2734,23 @@ async def _create_production_checkout(identity,authorization,plan):
         if not isinstance(bound,dict) or bound.get("id")!=intent_id or bound.get("checkoutId")!=checkout_id or bound.get("state")!="created":
             raise HTTPException(503,detail={"code":"ASAAS_CHECKOUT_LINK_FAILED"})
         return await _checkout_response_after_delivery(actor,intent_id,checkout_id,plan)
+
+@router.get("/premium/asaas/checkout-status")
+async def asaas_checkout_status(authorization:str|None=Header(default=None)):
+    # Read-only owner-scoped recovery hint. Never expose raw intent, URLs,
+    # legacy identifiers or payment data, and never create a new checkout.
+    identity=await _verified_identity(authorization)
+    actor=str(uuid.UUID(identity["id"]))
+    value=await _billing_rpc("orb_premium_v2_checkout_preflight",{"p_actor":actor})
+    if (not isinstance(value,dict) or "openIntent" not in value
+        or type(value.get("hasMembership")) is not bool or type(value.get("hasCourtesy")) is not bool):
+        raise HTTPException(503,detail={"code":"ASAAS_PREFLIGHT_UNAVAILABLE"})
+    intent=value["openIntent"]
+    if intent is not None and not isinstance(intent,dict):
+        raise HTTPException(503,detail={"code":"ASAAS_PREFLIGHT_UNAVAILABLE"})
+    return {"userId":actor,"pendingCheckout":intent is not None,
+        "existingPremium":value["hasMembership"] or value["hasCourtesy"],
+        "createsCheckout":False,"paymentVerified":False}
 
 @router.post("/premium/asaas/checkout")
 async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authorization:str|None=Header(default=None)):
