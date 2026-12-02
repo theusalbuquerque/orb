@@ -2471,6 +2471,16 @@ def _asaas_pilot_checkout_enabled(identity,plan):
     return (_asaas_pilot_identity(identity) and plan=="individual"
         and os.getenv("ORB_ASAAS_PILOT_CHECKOUT","")=="APPROVED_INDIVIDUAL_PILOT")
 
+@router.get("/premium/asaas/pilot-offer")
+async def asaas_pilot_offer(authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    scoped=_asaas_pilot_identity(identity)
+    enabled=scoped and _asaas_pilot_checkout_enabled(identity,"individual") and _asaas_production_credentials() is not None
+    return {"userId":identity["id"],"pilot":scoped,"checkoutEnabled":enabled,
+            "plan":"individual" if scoped else None,"amountCents":697 if scoped else None,
+            "currency":"BRL","provider":"asaas" if scoped else None,
+            "publicSalesEnabled":_asaas_sales_enabled()}
+
 def _asaas_sales_enabled():
     # Deliberate deployment gate: cannot be toggled by an app or env typo.
     # Automatic activation, provider cancellation and client checkout flow must
