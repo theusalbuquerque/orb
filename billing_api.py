@@ -3701,6 +3701,50 @@ async def sandbox_proration_status(authorization:str|None=Header(default=None)):
         row["amount_cents"],evidence["evidence"],evidence["paymentStatus"])
     return {**_sandbox_proration_response(row),**evidence}
 
+@router.get("/sandbox/asaas/switch-preflight")
+async def sandbox_switch_preflight(authorization:str|None=Header(default=None)):
+    """Read-only, owner-only diagnostic. No checkout, adoption or entitlement writes."""
+    identity=await _verified_identity(authorization)
+    if identity.get("developer") is not True:
+        raise HTTPException(403,detail={"code":"ASAAS_SANDBOX_OWNER_ONLY"})
+    if not _asaas_sandbox_ready():
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_NOT_CONFIGURED"})
+    uid=str(uuid.UUID(identity["id"]))
+    renewal=await _sandbox_store("read",uid,"renewal")
+    pror=await _sandbox_store("read",uid,"proration")
+    base={"sandbox":True,"executionEnabled":False,"oldRecurrencePreserved":True,
+        "authorizationVerified":False,"entitlementGranted":False}
+    if not renewal or not renewal.get("checkout_id"):
+        return {**base,"reason":"NEW_RECURRENCE_NOT_VERIFIED","prorationVerified":False}
+    try:
+        evidence=await _sandbox_read_deferred_evidence(renewal)
+        conventional=await _sandbox_conventional_evidence(uid)
+        payment={"paymentVerified":False,"evidence":"missing_or_unbound"}
+        if (pror and pror.get("renewal_ref")==renewal["ref"] and pror.get("checkout_id")
+            and pror.get("state")=="confirmed" and pror.get("amount_cents")==_sandbox_proration_fixture()["chargeCents"]):
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                records=await _sandbox_list_records(client,"payments",{"checkoutSession":pror["checkout_id"]})
+            payment=_sandbox_proration_evidence(pror,records)
+    except (httpx.HTTPError,ValueError,TypeError,AttributeError,KeyError):
+        raise HTTPException(503,detail={"code":"ASAAS_SANDBOX_SWITCH_STATUS_UNAVAILABLE"}) from None
+    preflight=_sandbox_switch_preflight(renewal,evidence,conventional)
+    blockers=[]
+    if not preflight["newPendingObserved"]:
+        blockers.append("NEW_RECURRENCE_NOT_VERIFIED")
+    if not preflight["alignedPaidPeriod"]:
+        blockers.append(preflight["reason"] if preflight["reason"]!="NEW_RECURRENCE_NOT_VERIFIED" else "OLD_CONTRACT_NOT_VERIFIED")
+    if not payment["paymentVerified"]:
+        blockers.append("PRORATION_NOT_VERIFIED")
+    # Pending Sandbox recurrence cannot certify a reusable card authorization.
+    blockers.append("NEW_AUTHORIZATION_NOT_VERIFIED")
+    result={**preflight,**base,"newFirstDueDate":renewal["first_due"],
+        "prorationVerified":payment["paymentVerified"],"prorationEvidence":payment["evidence"],
+        "prorationSimulated":True,"blockers":blockers,
+        "reason":blockers[0]}
+    logging.getLogger("uvicorn.error").info("Asaas sandbox switch diagnostic blockers=%s prorationVerified=%s",
+        blockers,payment["paymentVerified"])
+    return result
+
 def _sandbox_proration_event(conn,body,event):
     if event not in ("CHECKOUT_CREATED","CHECKOUT_PAID","CHECKOUT_CANCELED","CHECKOUT_EXPIRED"): return
     checkout=body.get("checkout")
@@ -3824,13 +3868,22 @@ async def asaas_webhook(request: Request, asaas_access_token: str | None = Heade
         if isinstance(checkout,dict) and _asaas_provider_id(checkout.get("id")):
             expected={"CHECKOUT_CREATED":"ACTIVE","CHECKOUT_PAID":"PAID","CHECKOUT_CANCELED":"CANCELED","CHECKOUT_EXPIRED":"EXPIRED"}[event]
             if checkout.get("status") not in (None,expected):
+                observed=checkout.get("status")
+                observed=observed if observed in ("ACTIVE","PAID","CANCELED","EXPIRED") else "UNKNOWN"
+                logging.getLogger("uvicorn.error").warning("Asaas sandbox callback review event=%s expected=%s observed=%s",
+                    event,expected,observed)
                 raise HTTPException(409,detail="Sandbox checkout event status mismatch")
             try: ref=str(uuid.UUID(str(checkout.get("externalReference"))))
             except (ValueError,TypeError,AttributeError): ref=None
             eid=_asaas_provider_id(body.get("id"))
             if not eid: raise HTTPException(400,detail="Invalid sandbox event id")
-            durable=await _billing_rpc("orb_sandbox_experiment_event",{"p_event_id":eid,"p_event":event,
-                "p_checkout":checkout["id"],"p_ref":ref})
+            try:
+                durable=await _billing_rpc("orb_sandbox_experiment_event",{"p_event_id":eid,"p_event":event,
+                    "p_checkout":checkout["id"],"p_ref":ref})
+            except HTTPException as exc:
+                logging.getLogger("uvicorn.error").warning("Asaas sandbox durable callback review event=%s HTTP=%s",
+                    event,exc.status_code)
+                raise
             if durable.get("latePaymentReview"):
                 logging.getLogger("uvicorn.error").warning("Late payment for closed durable sandbox checkout; manual review")
     result = _sandbox_event(body)

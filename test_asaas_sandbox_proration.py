@@ -94,3 +94,37 @@ class SandboxProrationTests(unittest.TestCase):
             self.assertEqual(self.client.post(self.path).status_code,503)
             self.assertEqual(self.client.post(self.path).status_code,409)
             self.assertEqual(upstream.post.await_count,1)
+
+    def test_switch_preflight_is_read_only_and_refuses_unaligned_dates(self):
+        import copy
+        self.store.seed("proration",self.owner["id"],str(uuid.uuid4()),"family",793,
+            parent=self.ref,cid="chk_detached",state="confirmed")
+        upstream=self.upstream()
+        snapshot=copy.deepcopy(self.store.rows)
+        old=[{"plan":"duo","paymentStatus":"CONFIRMED","subscriptionStatus":"ACTIVE","nextDueDate":"2027-01-02"}]
+        with patch.object(b,"_sandbox_read_deferred_evidence",AsyncMock(return_value={"pendingWithoutCaptureObserved":True})),patch.object(b,"_sandbox_conventional_evidence",AsyncMock(return_value=old)),patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            result=self.client.get("/api/billing/sandbox/asaas/switch-preflight")
+            self.assertEqual(result.status_code,200,result.text)
+            result=result.json()
+            self.assertTrue(result["prorationVerified"])
+            self.assertFalse(result["executionEnabled"])
+            self.assertFalse(result["authorizationVerified"])
+            self.assertEqual(result["reason"],"BILLING_DATE_MISMATCH")
+            self.assertIn("NEW_AUTHORIZATION_NOT_VERIFIED",result["blockers"])
+            upstream.post.assert_not_awaited()
+            upstream.delete.assert_not_awaited()
+            upstream.put.assert_not_awaited()
+        self.assertEqual(self.store.rows,snapshot)
+    def test_switch_preflight_rejects_non_developer(self):
+        with patch.object(b,"_verified_identity",AsyncMock(return_value={**self.owner,"developer":False})):
+            self.assertEqual(self.client.get("/api/billing/sandbox/asaas/switch-preflight").status_code,403)
+    def test_switch_preflight_rechecks_confirmed_payment(self):
+        self.store.seed("proration",self.owner["id"],str(uuid.uuid4()),"family",793,
+            parent=self.ref,cid="chk_detached",state="confirmed")
+        self.pay["status"]="REFUNDED"
+        upstream=self.upstream()
+        with patch.object(b,"_sandbox_read_deferred_evidence",AsyncMock(return_value={"pendingWithoutCaptureObserved":True})),patch.object(b,"_sandbox_conventional_evidence",AsyncMock(return_value=[])),patch.object(b.httpx,"AsyncClient",return_value=upstream):
+            result=self.client.get("/api/billing/sandbox/asaas/switch-preflight").json()
+            self.assertFalse(result["prorationVerified"])
+            self.assertIn("PRORATION_NOT_VERIFIED",result["blockers"])
+            self.assertFalse(result["executionEnabled"])
