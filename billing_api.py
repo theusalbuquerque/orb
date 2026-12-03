@@ -1574,7 +1574,7 @@ async def subscription_for_identity(
     if courtesy["premium"]:
         return _subscription_state(identity, courtesy)
 
-    if _shared_entitlements_enabled() or _asaas_pilot_identity(identity):
+    if _shared_entitlements_enabled() or _asaas_pilot_identity(identity) or await _pilot_group_member(identity):
         shared=await _verified_shared_entitlement(identity)
         if shared is not None:
             return shared
@@ -1625,7 +1625,7 @@ async def _group_snapshot_for_actor(actor: str):
         if not isinstance(value, dict) or not isinstance(value.get("invites"), list):
             raise ValueError("Invalid group snapshot")
         return {"userId": actor, "group": value.get("group"),
-                "invites": value["invites"], "managementEnabled": _group_mutations_enabled()}
+                "invites": value["invites"], "managementEnabled": _group_mutations_enabled() or _pilot_group_management(value,actor)}
     except (httpx.HTTPError, ValueError, TypeError):
         raise HTTPException(503, detail={"code": "PREMIUM_GROUP_STORAGE_UNAVAILABLE"}) from None
 
@@ -1748,7 +1748,7 @@ class GroupRevokeRequest(BaseModel):
 
 async def _group_mutation(authorization, function, fields):
     identity = await _verified_identity(authorization)  # real verification for writes
-    if not _group_mutations_enabled():
+    if not _group_mutations_enabled() and not await _pilot_group_action(identity,function,fields):
         raise HTTPException(409, detail={"code":"PREMIUM_GROUPS_NOT_LIVE"})
     actor = str(uuid.UUID(identity["id"]))
     if function == "invite":
@@ -1847,7 +1847,7 @@ async def premium_group_notifications(limit:int=Query(default=50,ge=1,le=100),au
         or len(value["items"])>limit or type(value.get("unreadCount")) is not int or value["unreadCount"]<0):
         raise HTTPException(503,detail={"code":"PREMIUM_NOTIFICATIONS_UNAVAILABLE"})
     return {"userId":actor,"items":value["items"],"unreadCount":value["unreadCount"],
-        "managementEnabled":_group_mutations_enabled()}
+        "managementEnabled":_group_mutations_enabled() or _pilot_group_management(await _pilot_group_snapshot(actor),actor)}
 
 @router.post("/premium/group/notifications/read")
 async def premium_group_notifications_read(body:PremiumNotificationsReadRequest,authorization:str|None=Header(default=None)):
@@ -2157,7 +2157,7 @@ async def _asaas_production_webhook_configuration():
 async def _repair_production_webhook():
     # Explicit maintenance only; no checkout, subscription or payment writes.
     if (os.getenv("ORB_ASAAS_WEBHOOK_MAINTENANCE")!="REPAIR_EXISTING_ORB_HOOK"
-        or _asaas_sales_enabled() or _asaas_pilot_owner()):
+        or _asaas_sales_enabled() or _asaas_pilot_owner() or _asaas_shared_pilot_owners()):
         return "disabled"
     creds=_asaas_production_credentials()
     if not creds or await _asaas_production_probe()!="APPROVED":
@@ -2554,7 +2554,7 @@ async def _asaas_reconciliation_loop():
     while True:
         try:
             await _asaas_reconciliation_batch()
-            if _asaas_activation_enabled() or _asaas_pilot_owner():
+            if _asaas_activation_enabled() or _asaas_pilot_owner() or _asaas_shared_pilot_owners():
                 await _asaas_activation_batch()
         except asyncio.CancelledError:
             raise
@@ -2590,21 +2590,98 @@ def _asaas_pilot_owner():
     except (ValueError,TypeError,AttributeError):
         return None
 
+def _asaas_shared_pilot_owners():
+    # Retain owner scope independently of the checkout gate. Never reassign a
+    # paid pilot to another tier or remove its scope just to close new sales.
+    result={}
+    individual=_asaas_pilot_owner()
+    for tier in ("duo","family"):
+        raw=os.getenv("ORB_ASAAS_"+tier.upper()+"_PILOT_OWNER","").strip()
+        try:
+            actor=str(uuid.UUID(raw))
+            if actor==raw and uuid.UUID(actor).int and actor!=individual:
+                result[tier]=actor
+        except (ValueError,TypeError,AttributeError):
+            pass
+    if len(set(result.values()))!=len(result):
+        return {}
+    return result
+
+def _asaas_pilot_plan(actor):
+    if actor and actor==_asaas_pilot_owner():
+        return "individual"
+    return next((tier for tier,owner in _asaas_shared_pilot_owners().items() if actor==owner),None)
+
 def _asaas_pilot_identity(identity):
-    actor=_asaas_pilot_owner()
-    return actor is not None and identity.get("id")==actor and identity.get("developer") is False
+    return identity.get("developer") is False and _asaas_pilot_plan(identity.get("id")) is not None
 
 def _asaas_pilot_checkout_enabled(identity,plan):
-    return (_asaas_pilot_identity(identity) and plan=="individual"
-        and os.getenv("ORB_ASAAS_PILOT_CHECKOUT","")=="APPROVED_INDIVIDUAL_PILOT")
+    if not _asaas_pilot_identity(identity) or _asaas_pilot_plan(identity.get("id"))!=plan:
+        return False
+    key="ORB_ASAAS_PILOT_CHECKOUT" if plan=="individual" else "ORB_ASAAS_"+plan.upper()+"_PILOT_CHECKOUT"
+    return os.getenv(key,"")=="APPROVED_"+plan.upper()+"_PILOT"
+
+def _pilot_group_match(group, actor):
+    if not isinstance(group,dict) or group.get("tier") not in _asaas_shared_pilot_owners():
+        return False
+    members=group.get("members")
+    if not isinstance(members,list) or any(not isinstance(m,dict) for m in members):
+        return False
+    owners=[m.get("userId") for m in members if m.get("slot")==1]
+    return (owners==[_asaas_shared_pilot_owners()[group["tier"]]] and
+        any(m.get("userId")==actor for m in members))
+
+def _pilot_invite_match(invite):
+    return (isinstance(invite,dict) and invite.get("tier") in _asaas_shared_pilot_owners()
+        and invite.get("inviterId")==_asaas_shared_pilot_owners()[invite["tier"]])
+
+def _pilot_group_management(snapshot,actor):
+    if not isinstance(snapshot,dict):
+        return False
+    return (_pilot_group_match(snapshot.get("group"),actor) or
+        any(_pilot_invite_match(i) for i in snapshot.get("invites",[])))
+
+async def _pilot_group_snapshot(actor):
+    if not _asaas_shared_pilot_owners():
+        return {}
+    value=await _billing_rpc("orb_premium_v2_snapshot",{"p_actor":actor})
+    if not isinstance(value,dict) or not isinstance(value.get("invites"),list):
+        raise HTTPException(503,detail={"code":"PREMIUM_GROUP_STORAGE_UNAVAILABLE"})
+    return value
+
+async def _pilot_group_member(identity):
+    if identity.get("developer") is not False or not _asaas_shared_pilot_owners():
+        return False
+    actor=str(uuid.UUID(identity["id"]))
+    return _pilot_group_match((await _pilot_group_snapshot(actor)).get("group"),actor)
+
+async def _pilot_group_action(identity,function,fields):
+    if identity.get("developer") is not False or not _asaas_shared_pilot_owners():
+        return False
+    actor=str(uuid.UUID(identity["id"]))
+    snapshot=await _pilot_group_snapshot(actor)
+    group=snapshot.get("group")
+    own_group=_pilot_group_match(group,actor)
+    if function=="respond":
+        return any(_pilot_invite_match(i) and i.get("id")==fields.get("p_invite")
+            for i in snapshot["invites"])
+    if not own_group:
+        return False
+    if function in ("invite","remove","leave"):
+        return fields.get("p_subscription")==group.get("id")
+    if function=="revoke":
+        return group.get("role")=="owner" and any(i.get("id")==fields.get("p_invite")
+            for i in group.get("pending",[]) if isinstance(i,dict))
+    return False
 
 @router.get("/premium/asaas/pilot-offer")
 async def asaas_pilot_offer(authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
     scoped=_asaas_pilot_identity(identity)
-    enabled=scoped and _asaas_pilot_checkout_enabled(identity,"individual") and _asaas_production_credentials() is not None
+    tier=_asaas_pilot_plan(identity["id"]) if scoped else None
+    enabled=scoped and _asaas_pilot_checkout_enabled(identity,tier) and _asaas_production_credentials() is not None
     return {"userId":identity["id"],"pilot":scoped,"checkoutEnabled":enabled,
-            "plan":"individual" if scoped else None,"amountCents":697 if scoped else None,
+            "plan":tier,"amountCents":SANDBOX_TIERS[tier]["cents"] if tier else None,
             "currency":"BRL","provider":"asaas" if scoped else None,
             "publicSalesEnabled":_asaas_sales_enabled()}
 
@@ -2831,8 +2908,8 @@ async def _asaas_activation_identity(owner_id):
 
 async def _asaas_activate_claim(receipt):
     if not _asaas_activation_enabled():
-        pilot=_asaas_pilot_owner()
-        if not pilot or receipt.get("ownerId")!=pilot or receipt.get("planId")!="individual" or receipt.get("amountCents")!=697:
+        tier=_asaas_pilot_plan(receipt.get("ownerId"))
+        if not tier or receipt.get("planId")!=tier or type(receipt.get("amountCents")) is not int or receipt.get("amountCents")!=SANDBOX_TIERS[tier]["cents"]:
             raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_DISABLED"})
     try:
         actor=str(uuid.UUID(receipt["ownerId"]))
@@ -2883,9 +2960,17 @@ async def _asaas_activation_batch():
         batch=await _billing_rpc("orb_premium_v2_claim_activation",{"p_limit":1})
     else:
         pilot=_asaas_pilot_owner()
-        if not pilot:
+        owners=_asaas_shared_pilot_owners()
+        if not pilot and not owners:
             return {"claimed":0,"applied":0,"enabled":False}
-        batch=await _billing_rpc("orb_premium_v2_claim_pilot_activation",{"p_limit":1,"p_actor":pilot})
+        batch=[]
+        if pilot:
+            batch=await _billing_rpc("orb_premium_v2_claim_pilot_activation",{"p_limit":1,"p_actor":pilot})
+        if batch==[]:
+            for tier,owner in owners.items():
+                batch=await _billing_rpc("orb_premium_v2_claim_scoped_activation",{"p_limit":1,"p_actor":owner,"p_tier":tier})
+                if batch!=[]:
+                    break
     if not isinstance(batch,list) or len(batch)>1:
         raise HTTPException(503,detail={"code":"ASAAS_ACTIVATION_INVALID_BATCH"})
     applied=0
@@ -2928,7 +3013,7 @@ async def subscription_checkout(body: SubscriptionCheckoutRequest, authorization
 
 
 async def _checkout_for_identity(body: SubscriptionCheckoutRequest, identity: dict[str, Any], authorization: str | None):
-    if _asaas_sales_enabled() or _asaas_pilot_identity(identity):
+    if _asaas_sales_enabled() or _asaas_pilot_identity(identity) or await _pilot_group_member(identity):
         raise HTTPException(409,detail={"code":"USE_ASAAS_CHECKOUT"})
     courtesy = await _verified_courtesy_entitlement(authorization)
     if courtesy["premium"] and not identity["developer"]:
@@ -3053,7 +3138,7 @@ async def _cancel_asaas_for_identity(identity):
 @router.post("/subscription/cancel")
 async def subscription_cancel(authorization: str | None = Header(default=None)):
     identity = await _verified_identity(authorization)
-    if _shared_entitlements_enabled() or _asaas_pilot_identity(identity):
+    if _shared_entitlements_enabled() or _asaas_pilot_identity(identity) or await _pilot_group_member(identity):
         group_result=await _cancel_asaas_for_identity(identity)
         if group_result is not None:
             return group_result
