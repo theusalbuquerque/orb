@@ -603,9 +603,16 @@ async def global_local_feedback(request: Request):
     title, artist = track.get("title"), track.get("artist")
     if not isinstance(title, str) or not isinstance(artist, str) or not 0 < len(title.strip()) <= 240 or not 0 < len(artist.strip()) <= 240:
         raise HTTPException(400, "Invalid track")
+    metadata = {"title": title.strip(), "artist": artist.strip()}
+    client_event = track.get("clientEventId")
+    if client_event is not None:
+        try:
+            metadata["clientEventId"] = str(uuid.UUID(client_event))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(400, "Invalid client recognition ID") from None
     async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
         event = await _global_rpc(client, "orb_sense_global_record", {
-            "p_account": account, "p_track": {"title": title.strip(), "artist": artist.strip()},
+            "p_account": account, "p_track": metadata,
             "p_points": None, "p_source": "local",
         })
         if not event:
