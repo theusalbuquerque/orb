@@ -347,10 +347,10 @@ def parse_match(data: dict, sample_duration_ms: int = 8000):
         artists = item.get("artists") or []
         artist = ", ".join(a["name"].strip() for a in artists if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip())
         score = item.get("score")
-        if not isinstance(score, (int, float)) or score < 80:
+        if type(score) not in (int, float) or not 80 <= score <= 100:
             continue
         if isinstance(title, str) and title.strip() and artist:
-            return {"title": title.strip()[:240], "artist": artist[:240], "acrId": str(item.get("acrid") or "")[:128], **_sense_timing(item, sample_duration_ms)}
+            return {"title": title.strip()[:240], "artist": artist[:240], "acrId": str(item.get("acrid") or "")[:128], "confidence": min(100, max(0, int(score))), "source": "acrcloud", **_sense_timing(item, sample_duration_ms)}
     return None
 
 
@@ -434,4 +434,195 @@ async def identify(request: Request):
         except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError) as exc:
             _logger.warning("Orb Sense ACRCloud failure: type=%s", type(exc).__name__)
             raise HTTPException(502, {"code": "ACR_UNAVAILABLE"}) from None
+        # Old clients and non-participants keep the previous behavior.
+        if track is not None and global_enabled() and request.headers.get("X-Orb-Sense-Global") == "1":
+            try:
+                await _global_remember_acr(client, account, track, sample)
+            except Exception as exc:
+                # Learning is best effort; do not break ordinary recognition.
+                _logger.warning("Orb Sense candidate unavailable: type=%s", type(exc).__name__)
         return {"track": track, "outcome": outcome}
+
+# Orb Sense Global v1: only independently computed landmarks, never PCM at rest.
+GLOBAL_POINTS_MAX = 20_000
+GLOBAL_BODY_MAX = 400_000
+GLOBAL_REVISION = "sense-global-v1"
+
+def global_enabled():
+    return os.getenv("ORB_SENSE_GLOBAL_ENABLED", "true").lower() == "true"
+
+def global_learning_enabled():
+    # The candidate review queue may retain independently computed hashes;
+    # publication requires a separate explicit database-owner decision.
+    return os.getenv("ORB_SENSE_GLOBAL_CANDIDATES", "true").lower() == "true"
+
+def _global_points(value):
+    if not isinstance(value, list) or len(value) > GLOBAL_POINTS_MAX:
+        raise HTTPException(400, "Invalid fingerprint points")
+    points = []
+    for pair in value:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or type(pair[0]) is not int or type(pair[1]) is not int
+                or not 0 <= pair[0] <= 0xFFFFF or not 0 <= pair[1] <= 255
+                or pair[0] & 15 not in (4, 8, 12)):
+            raise HTTPException(400, "Invalid fingerprint point")
+        points.append(pair)
+    return points
+
+def _capture_fingerprint(wav_bytes):
+    # Same version-1 FFT, Hann window, five bands and temporal pairs as Android.
+    # Recompute from the actual provider-identified sample; client metadata
+    # alone is never accepted as evidence for a global reference.
+    import numpy as np
+    with wave.open(io.BytesIO(wav_bytes), "rb") as src:
+        pcm = np.frombuffer(src.readframes(src.getnframes()), dtype="<i2").astype(np.float64)
+    n, hop = 1024, 512
+    if pcm.size < n * 4:
+        return []
+    windows = np.lib.stride_tricks.sliding_window_view(pcm, n)[::hop]
+    spectrum = np.abs(np.fft.rfft(windows * np.hanning(n), axis=1)) ** 2
+    bins = (8, 20, 42, 85, 170, 321)
+    peaks = []
+    for row in spectrum:
+        maximum = float(np.max(row[8:321]))
+        peak = []
+        for a, b in zip(bins, bins[1:]):
+            k = a + int(np.argmax(row[a:b]))
+            if maximum > 1e6 and row[k] >= maximum * .008 and row[k] > row[k-1] and row[k] >= row[k+1]:
+                peak.append(k // 2)
+        peaks.append(peak)
+    return [[(a << 12) | (b << 4) | dt, t]
+            for t, left in enumerate(peaks) for dt in (4, 8, 12)
+            if t + dt < len(peaks) for a in left for b in peaks[t+dt]]
+
+async def _global_rpc(client, function, payload):
+    credentials = quota_credentials()
+    if not credentials:
+        raise HTTPException(503, "Global recognition storage not configured")
+    url, headers = credentials
+    try:
+        response = await client.post(f"{url}/rest/v1/rpc/{function}", headers=headers,
+                                     json=payload, timeout=httpx.Timeout(9, connect=4))
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        _logger.warning("Orb Sense Global unavailable: rpc=%s type=%s", function, type(exc).__name__)
+        raise HTTPException(503, "Global recognition storage unavailable") from None
+
+async def _global_json(request, limit=GLOBAL_BODY_MAX):
+    import json
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Expected application/json")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > limit:
+            raise HTTPException(413, "Request too large")
+        data.extend(chunk)
+    try:
+        value = json.loads(data)
+        if not isinstance(value, dict):
+            raise ValueError()
+        return value
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(400, "Invalid JSON") from None
+
+def _global_feedback_fields(value):
+    verdict = value.get("correct")
+    reason = value.get("reason")
+    correction = value.get("correction")
+    if (type(verdict) is not bool or (verdict and reason is not None)
+            or (not verdict and reason not in ("song", "artist", "version", "metadata", "noise"))
+            or (correction is not None and (not isinstance(correction, str) or len(correction) > 300))):
+        raise HTTPException(400, "Invalid feedback")
+    return verdict, reason, correction
+
+async def _global_remember_acr(client, account, track, sample):
+    points = None
+    if global_learning_enabled():
+        points = await asyncio.to_thread(_capture_fingerprint, sample)
+        if len(points) > GLOBAL_POINTS_MAX:
+            points = None
+    event = await _global_rpc(client, "orb_sense_global_record", {
+        "p_account": account, "p_track": track, "p_points": points, "p_source": "acrcloud",
+    })
+    if event:
+        track["recognitionId"] = str(uuid.UUID(event))
+
+@router.get("/global/health")
+async def global_health():
+    if not global_enabled():
+        return {"ready": False, "revision": GLOBAL_REVISION}
+    async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+        result = await _global_rpc(client, "orb_sense_global_health", {})
+    return {**result, "revision": GLOBAL_REVISION, "candidatesEnabled": global_learning_enabled(),
+            "ownerOnly": owner_only()}
+
+@router.post("/global/lookup")
+async def global_lookup(request: Request):
+    if not global_enabled():
+        raise HTTPException(503, "Global recognition disabled")
+    account = await premium_account(request)
+    payload = await _global_json(request)
+    if type(payload.get("format")) is not int or payload["format"] != 1:
+        raise HTTPException(400, "Unsupported fingerprint version")
+    points = _global_points(payload.get("points"))
+    if len({p[0] for p in points}) < 80:
+        return {"track": None}
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        return await _global_rpc(client, "orb_sense_global_lookup", {"p_account": account, "p_points": points})
+
+@router.post("/global/feedback")
+async def global_feedback(request: Request):
+    if not global_enabled():
+        raise HTTPException(503, "Global recognition disabled")
+    account = await premium_account(request)
+    payload = await _global_json(request, 4096)
+    verdict, reason, correction = _global_feedback_fields(payload)
+    try:
+        event = str(uuid.UUID(payload["recognitionId"]))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise HTTPException(400, "Invalid recognition ID") from None
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        return await _global_rpc(client, "orb_sense_global_feedback", {
+            "p_account": account, "p_event": event, "p_verdict": verdict,
+            "p_reason": reason, "p_correction": correction,
+        })
+
+@router.post("/global/local-feedback")
+async def global_local_feedback(request: Request):
+    # Explicit user feedback from a local-only result. No acoustic data and
+    # no promotion eligibility: the server cannot attest that local match.
+    if not global_enabled():
+        raise HTTPException(503, "Global recognition disabled")
+    account = await premium_account(request)
+    payload = await _global_json(request, 4096)
+    verdict, reason, correction = _global_feedback_fields(payload)
+    track = payload.get("track")
+    if not isinstance(track, dict):
+        raise HTTPException(400, "Invalid track")
+    title, artist = track.get("title"), track.get("artist")
+    if not isinstance(title, str) or not isinstance(artist, str) or not 0 < len(title.strip()) <= 240 or not 0 < len(artist.strip()) <= 240:
+        raise HTTPException(400, "Invalid track")
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        event = await _global_rpc(client, "orb_sense_global_record", {
+            "p_account": account, "p_track": {"title": title.strip(), "artist": artist.strip()},
+            "p_points": None, "p_source": "local",
+        })
+        if not event:
+            raise HTTPException(429, "Feedback quota reached")
+        result = await _global_rpc(client, "orb_sense_global_feedback", {
+            "p_account": account, "p_event": event, "p_verdict": verdict,
+            "p_reason": reason, "p_correction": correction,
+        })
+        return {**result, "recognitionId": event}
+
+@router.post("/global/forget")
+async def global_forget(request: Request):
+    # Allow account data deletion even if the global feature is disabled.
+    # Authenticated identity only; never accept a user ID from the body.
+    bearer = request.headers.get("Authorization", "")
+    from billing_api import _verified_identity
+    identity = await _verified_identity(bearer)
+    account = str(uuid.UUID(identity["id"]))
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        return {"deleted": await _global_rpc(client, "orb_sense_global_forget", {"p_account": account}) is True}
