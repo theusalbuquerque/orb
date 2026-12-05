@@ -340,6 +340,9 @@ def parse_match(data: dict, sample_duration_ms: int = 8000):
         if code in (3003, 3015):
             raise HTTPException(429, {"code": "ACR_LIMIT", "providerCode": code})
         raise HTTPException(502, {"code": "ACR_PROVIDER_ERROR", "providerCode": code})
+    # Compare all candidates; the first provider entry is not necessarily the
+    # exact recording. Different vocal versions can share instrumental landmarks.
+    candidates = []
     for item in data.get("metadata", {}).get("music", []):
         if not isinstance(item, dict):
             continue
@@ -347,11 +350,30 @@ def parse_match(data: dict, sample_duration_ms: int = 8000):
         artists = item.get("artists") or []
         artist = ", ".join(a["name"].strip() for a in artists if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip())
         score = item.get("score")
-        if type(score) not in (int, float) or not 80 <= score <= 100:
+        if type(score) not in (int, float) or not 0 <= score <= 100:
             continue
-        if isinstance(title, str) and title.strip() and artist:
-            return {"title": title.strip()[:240], "artist": artist[:240], "acrId": str(item.get("acrid") or "")[:128], "confidence": min(100, max(0, int(score))), "source": "acrcloud", **_sense_timing(item, sample_duration_ms)}
-    return None
+        if not isinstance(title, str) or not title.strip() or not artist:
+            continue
+        acrid = str(item.get("acrid") or "")[:128]
+        external = item.get("external_ids")
+        isrc = str(external.get("isrc") or "").strip().upper() if isinstance(external, dict) else ""
+        identity = (title.strip().casefold(), artist.casefold(), isrc or acrid)
+        track = {"title": title.strip()[:240], "artist": artist[:240], "acrId": acrid, "confidence": int(score), "source": "acrcloud", **_sense_timing(item, sample_duration_ms)}
+        if isrc:
+            track["isrc"] = isrc[:32]
+        album = item.get("album")
+        if isinstance(album, dict) and isinstance(album.get("name"), str):
+            track["album"] = album["name"][:240]
+        candidates.append((float(score), identity, track))
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    if not candidates or candidates[0][0] < 90:
+        return None
+    best_score, best_identity, best_track = candidates[0]
+    # A near tie between distinct recording identities must not seed a cache.
+    if any(best_score - score < 10 and identity != best_identity
+           for score, identity, _ in candidates[1:]):
+        return None
+    return best_track
 
 
 _quota_startup_ok = False
