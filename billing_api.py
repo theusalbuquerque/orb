@@ -1567,6 +1567,11 @@ async def subscription_for_identity(
     if known["premium"] and (identity["developer"] or known["billingActive"]):
         known["nextRenewalAt"] = await _next_renewal_for_account(identity)
         return known
+    receipts = await _mp_cancel_status_receipts(identity)
+    if receipts:
+        retained = _mp_cancel_projection(identity, receipts)
+        if retained["premium"]:
+            return retained
     courtesy = await _verified_courtesy_entitlement(authorization)
 
     # A valid, unexpired courtesy grant is already verified by Supabase.
@@ -1586,6 +1591,8 @@ async def subscription_for_identity(
         await _recover_mp_subscription_by_email(identity)
 
     state = _subscription_state(identity, courtesy)
+    if receipts and not state["premium"]:
+        return _mp_cancel_projection(identity, receipts)
     state["nextRenewalAt"] = await _next_renewal_for_account(identity)
     return state
 
@@ -3135,6 +3142,298 @@ async def _cancel_asaas_for_identity(identity):
             "cancelAtPeriodEnd":state.get("premium") is True,
             "automaticRefund":False,"cancellationMode":"stop_renewal_keep_paid_period"}
 
+# Mercado Pago cancellation: verified provider state, not cached checkout status.
+async def _mp_cancel_rpc(name, fields):
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.0)) as client:
+            response = await client.post(SUPABASE_URL + '/rest/v1/rpc/' + name,
+                headers=_group_service_headers(), json=fields)
+            response.raise_for_status()
+            return response.json()
+    except (httpx.HTTPError, ValueError, TypeError, HTTPException):
+        _billing_logger.warning('MP cancellation storage unavailable operation=%s', name)
+        raise HTTPException(503, detail={'code': 'MP_CANCELLATION_STORAGE_UNAVAILABLE'}) from None
+
+
+def _mp_date(value):
+    try:
+        dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        return dt if dt.tzinfo is not None else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _mp_period_end(anchor, months):
+    from calendar import monthrange
+    year, month = divmod(anchor.year * 12 + anchor.month - 1 + months, 12)
+    return anchor.replace(year=year, month=month + 1,
+        day=min(anchor.day, monthrange(year, month + 1)[1]))
+
+
+def _mp_cancel_error(response, stage):
+    import re
+    try:
+        body = response.json()
+    except (ValueError, TypeError):
+        body = {}
+    values = []
+    if isinstance(body, dict):
+        causes = body.get('cause')
+        if isinstance(causes, dict): causes = [causes]
+        if isinstance(causes, list):
+            values.extend(item.get('code') for item in causes[:5] if isinstance(item, dict))
+        values.extend((body.get('error'), body.get('code')))
+    allowed = {'bad_request', 'unauthorized', 'forbidden', 'not_found', 'invalid_status',
+               'invalid_transition', 'internal_server_error', 'too_many_requests'}
+    code = next((str(v) for v in values if str(v) in allowed or re.fullmatch(r'\d{1,6}', str(v))), 'unknown')
+    _billing_logger.warning('MP cancellation stage=%s upstream_http=%s provider_code=%s', stage, response.status_code, code)
+    if response.status_code in (401, 403): code = 'MP_CREDENTIALS_REJECTED'
+    elif response.status_code == 429: code = 'MP_RATE_LIMITED'
+    elif response.status_code == 404: code = 'MP_SUBSCRIPTION_NOT_FOUND'
+    elif 400 <= response.status_code < 500: code = 'MP_CANCELLATION_REJECTED'
+    else: code = 'MP_CANCELLATION_NOT_CONFIRMED'
+    return HTTPException(502, detail={'code': code})
+
+
+async def _mp_cancel_read(client, row, identity):
+    import re
+    pid, ref = row['provider_subscription_id'], row['checkout_ref']
+    if not isinstance(pid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', pid):
+        raise HTTPException(409, detail={'code': 'MP_INVALID_SUBSCRIPTION_LINK'})
+    if row['customer_ref'] != identity['id'] or (ref.startswith('orb2_') and _orb_signed_ref_owner(ref) != identity['id']):
+        raise HTTPException(409, detail={'code': 'MP_SUBSCRIPTION_OWNERSHIP_MISMATCH'})
+    try:
+        r = await client.get(f'{MP_API}/preapproval/{pid}', headers={'Authorization': f'Bearer {MP_ACCESS_TOKEN}'})
+    except httpx.HTTPError:
+        raise HTTPException(503, detail={'code': 'MP_CANCELLATION_UNAVAILABLE'}) from None
+    if r.status_code != 200:
+        raise _mp_cancel_error(r, 'verify')
+    try:
+        sub = r.json()
+        terms = sub['auto_recurring']
+        amount = float(terms['transaction_amount'])
+        if (not isinstance(sub, dict) or sub.get('id') != pid or sub.get('external_reference') != ref
+                or sub.get('reason') != 'Orb Premium' or row['plan'] not in ('monthly', 'yearly')
+                or terms.get('currency_id') != 'BRL' or terms.get('frequency_type') != 'months'
+                or terms.get('frequency') != (1 if row['plan'] == 'monthly' else 12)
+                or not math.isfinite(amount) or amount <= 0):
+            raise ValueError('identity/terms')
+        status = str(sub.get('status') or '').lower()
+        if status not in ('authorized', 'pending', 'paused', 'canceled', 'cancelled'):
+            raise ValueError('status')
+        return sub
+    except (ValueError, KeyError, TypeError, AttributeError):
+        _billing_logger.warning('MP cancellation refused: provider identity or terms mismatch')
+        raise HTTPException(409, detail={'code': 'MP_SUBSCRIPTION_OWNERSHIP_MISMATCH'}) from None
+
+
+async def _mp_paid_period(client, row, sub):
+    """Only a verified accredited charge can support a paid period, never a pending contract."""
+    import re
+    now = datetime.now(timezone.utc)
+    months = 1 if row['plan'] == 'monthly' else 12
+    headers = {'Authorization': f'Bearer {MP_ACCESS_TOKEN}'}
+    try:
+        r = await client.get(MP_API + '/authorized_payments/search', headers=headers,
+            params={'preapproval_id': row['provider_subscription_id'], 'limit': 50, 'offset': 0})
+        r.raise_for_status()
+        body = r.json()
+        invoices = body['results']
+        if not isinstance(invoices, list): raise ValueError('invoices')
+        candidates = []
+        for invoice in invoices:
+            if not isinstance(invoice, dict) or invoice.get('preapproval_id') != row['provider_subscription_id']:
+                continue
+            if invoice.get('external_reference') not in (None, '', row['checkout_ref']):
+                continue
+            if invoice.get('currency_id') != 'BRL': continue
+            payment = invoice.get('payment') or {}
+            pid = str(payment.get('id') or '')
+            anchor = _mp_date(invoice.get('debit_date'))
+            if (not re.fullmatch(r'[0-9]{1,30}', pid) or payment.get('status') != 'approved'
+                    or anchor is None or anchor > now): continue
+            end = _mp_period_end(anchor, months)
+            if end <= now: continue
+            candidates.append((end, pid, invoice))
+        for end, pid, invoice in sorted(candidates, key=lambda x: x[0], reverse=True)[:5]:
+            p = await client.get(MP_API + '/v1/payments/' + pid, headers=headers)
+            p.raise_for_status()
+            payment = p.json()
+            approved = _mp_date(payment.get('date_approved'))
+            amount = float(payment['transaction_amount'])
+            if (str(payment.get('id')) != pid or payment.get('status') != 'approved'
+                    or payment.get('status_detail') != 'accredited' or payment.get('currency_id') != 'BRL'
+                    or payment.get('external_reference') not in (None, '', row['checkout_ref'])
+                    or approved is None or approved > now or not math.isfinite(amount) or amount <= 0
+                    or round(amount, 2) != round(float(invoice['transaction_amount']), 2)):
+                continue
+            return end.astimezone(timezone.utc).isoformat(), pid, False
+        paging = body.get('paging') or {}
+        incomplete = int(paging.get('total', len(invoices))) > len(invoices) or len(candidates) > 5
+        return None, None, incomplete
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        _billing_logger.warning('MP cancellation paid-period verification pending')
+        return None, None, True
+
+
+async def _mp_cancel_receipts(identity):
+    data = await _mp_cancel_rpc('orb_mp_cancel_receipts', {'p_actor': identity['id']})
+    if not isinstance(data, list):
+        raise HTTPException(503, detail={'code': 'MP_CANCELLATION_STORAGE_UNAVAILABLE'})
+    rows = [r for r in data if isinstance(r, dict) and r.get('actor') == identity['id']]
+    with _db() as conn:
+        for r in rows:
+            conn.execute("UPDATE billing_subscriptions SET status='canceled', updated_at=? WHERE customer_ref=? AND provider='mercadopago' AND provider_subscription_id=? AND checkout_ref=? AND status!='canceled'",
+                (_now(), identity['id'], r.get('provider_id'), r.get('checkout_ref')))
+        conn.commit()
+    return rows
+
+
+def _mp_cancel_projection(identity, receipts, *, command=False):
+    now = datetime.now(timezone.utc)
+    valid = [(end, r) for r in receipts if not r.get('revoked_at') and r.get('payment_id')
+             and (end := _mp_date(r.get('paid_until'))) is not None and end > now]
+    chosen = max(valid, key=lambda x: x[0]) if valid else None
+    state = _subscription_state(identity)
+    if state.get('billingActive'):
+        return state
+    if chosen:
+        end, r = chosen
+        state.update(premium=True, status='active', premiumSource='billing', provider='mercadopago',
+            premiumPlan=r['plan'], checkoutRef=r['checkout_ref'], amount=float(r['amount']),
+            planTier='individual', planSeats=1, planRole='owner', contractedAmount=float(r['amount']),
+            contractedInterval=r['plan'], premiumExpiresAt=end.astimezone(timezone.utc).isoformat())
+    elif not state.get('premium') and receipts:
+        state.update(status='canceled', provider='mercadopago', checkoutRef=receipts[0]['checkout_ref'])
+    if receipts:
+        state.update(billingActive=False, nextRenewalAt=None, cancelAtPeriodEnd=bool(chosen),
+            periodVerificationPending=any(r.get('evidence_pending') for r in receipts),
+            cancellationMode='stop_renewal_keep_paid_period', automaticRefund=False)
+        if command: state['status'] = 'canceled'
+    return state
+
+
+async def _mp_cancel_one(client, identity, row, sub):
+    until, payment_id, pending = await _mp_paid_period(client, row, sub)
+    status = str(sub.get('status')).lower()
+    if status not in ('canceled', 'cancelled'):
+        response = None
+        try:
+            response = await client.put(f"{MP_API}/preapproval/{row['provider_subscription_id']}",
+                headers={'Authorization': f'Bearer {MP_ACCESS_TOKEN}'}, json={'status': 'canceled'})
+            if response.status_code >= 400:
+                _mp_cancel_error(response, 'put')
+        except httpx.HTTPError:
+            _billing_logger.warning('MP cancellation PUT response lost; verifying provider state')
+        confirmed = await _mp_cancel_read(client, row, identity)
+        if str(confirmed.get('status')).lower() not in ('canceled', 'cancelled'):
+            if response is not None and response.status_code >= 400:
+                raise _mp_cancel_error(response, 'not_confirmed')
+            raise HTTPException(502, detail={'code': 'MP_CANCELLATION_NOT_CONFIRMED'})
+    saved = await _mp_cancel_rpc('orb_mp_cancel_receipt_save', {
+        'p_actor': identity['id'], 'p_provider_id': row['provider_subscription_id'],
+        'p_checkout_ref': row['checkout_ref'], 'p_plan': row['plan'],
+        'p_amount': float(sub['auto_recurring']['transaction_amount']),
+        'p_paid_until': until, 'p_payment_id': payment_id, 'p_evidence_pending': pending})
+    if saved is not True:
+        raise HTTPException(503, detail={'code': 'MP_CANCELLATION_CONFIRMED_STORAGE_PENDING'})
+    _update_by_checkout_ref(row['checkout_ref'], status='canceled')
+    _billing_logger.info('MP cancellation confirmed paid_period_verified=%s evidence_pending=%s', bool(until), pending)
+
+
+async def _mp_cancel_account(identity, authorization):
+    if not MP_ACCESS_TOKEN:
+        raise HTTPException(503, detail={'code': 'MP_NOT_CONFIGURED'})
+    rows = [dict(r) for r in _account_rows(identity) if r['provider'] == 'mercadopago']
+    # The current recurrence must not be blocked by old pending checkout attempts.
+    live = [r for r in rows if r['status'] == 'active'] or [r for r in rows if r['status'] in ('paused', 'past_due')]
+    async with httpx.AsyncClient(timeout=httpx.Timeout(7.0, connect=3.0)) as client:
+        candidates = []
+        if live:
+            failures = []
+            for row in live:
+                try:
+                    sub = await _mp_cancel_read(client, row, identity)
+                    await _mp_cancel_one(client, identity, row, sub)
+                except HTTPException as exc:
+                    failures.append(exc)
+            if failures:
+                raise failures[0]
+        else:
+            try:
+                r = await client.get(SUPABASE_URL + '/rest/v1/orb_billing_checkout_links',
+                    headers={'apikey': SUPABASE_KEY, 'Authorization': authorization},
+                    params={'select': 'checkout_ref,provider_subscription_id,plan', 'user_id': 'eq.' + identity['id'],
+                            'order': 'created_at.desc', 'limit': '20'})
+                r.raise_for_status()
+                links = r.json()
+                if not isinstance(links, list): raise ValueError('links')
+            except (httpx.HTTPError, ValueError, TypeError):
+                raise HTTPException(503, detail={'code': 'MP_CANCELLATION_LINKS_UNAVAILABLE'}) from None
+            seen = {r['provider_subscription_id'] for r in rows}
+            for link in links:
+                if not isinstance(link, dict) or _orb_signed_ref_owner(str(link.get('checkout_ref') or '')) != identity['id']:
+                    continue
+                if link.get('provider_subscription_id') in seen: continue
+                seen.add(link.get('provider_subscription_id'))
+                rows.append({**link, 'customer_ref': identity['id'], 'status': 'unknown'})
+            verified = []
+            last_error = None
+            for row in rows[:20]:
+                try:
+                    verified.append((row, await _mp_cancel_read(client, row, identity)))
+                except HTTPException as exc:
+                    last_error = exc
+            candidates = [x for x in verified if x[1]['status'] in ('authorized', 'paused')]
+            if not candidates:
+                canceled = [x for x in verified if x[1]['status'] in ('canceled', 'cancelled')]
+                pending = [x for x in verified if x[1]['status'] == 'pending']
+                candidates = (pending or canceled)[:1]
+            if not candidates:
+                if last_error: raise last_error
+                receipts = await _mp_cancel_receipts(identity)
+                if receipts: return _mp_cancel_projection(identity, receipts, command=True)
+                raise HTTPException(404, detail={'code': 'MP_NO_SUBSCRIPTION'})
+        for row, sub in candidates:
+            await _mp_cancel_one(client, identity, row, sub)
+    receipts = await _mp_cancel_receipts(identity)
+    result = _mp_cancel_projection(identity, receipts, command=True)
+    if result.get('billingActive') or result.get('status') != 'canceled':
+        raise HTTPException(502, detail={'code': 'MP_CANCELLATION_NOT_CONFIRMED'})
+    return result
+
+
+async def _mp_cancel_status_receipts(identity):
+    try:
+        receipts = await _mp_cancel_receipts(identity)
+    except HTTPException:
+        return []
+    pending = next((r for r in receipts if r.get('evidence_pending') and not r.get('revoked_at')), None)
+    if pending is None or _subscription_state(identity).get('billingActive'):
+        return receipts
+    try:
+        async with asyncio.timeout(4.0):
+            row = {'provider_subscription_id': pending['provider_id'], 'checkout_ref': pending['checkout_ref'],
+                   'customer_ref': identity['id'], 'plan': pending['plan']}
+            async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.5)) as client:
+                sub = await _mp_cancel_read(client, row, identity)
+                if sub.get('status') not in ('canceled', 'cancelled'):
+                    return receipts
+                until, payment_id, still_pending = await _mp_paid_period(client, row, sub)
+            if still_pending:
+                return receipts
+            saved = await _mp_cancel_rpc('orb_mp_cancel_receipt_save', {
+                'p_actor': identity['id'], 'p_provider_id': row['provider_subscription_id'],
+                'p_checkout_ref': row['checkout_ref'], 'p_plan': row['plan'],
+                'p_amount': float(pending['amount']), 'p_paid_until': until,
+                'p_payment_id': payment_id, 'p_evidence_pending': False})
+            if saved is True:
+                receipts = await _mp_cancel_receipts(identity)
+    except (HTTPException, TimeoutError, KeyError, TypeError, ValueError):
+        pass
+    return receipts
+
+
 @router.post("/subscription/cancel")
 async def subscription_cancel(authorization: str | None = Header(default=None)):
     identity = await _verified_identity(authorization)
@@ -3142,26 +3441,24 @@ async def subscription_cancel(authorization: str | None = Header(default=None)):
         group_result=await _cancel_asaas_for_identity(identity)
         if group_result is not None:
             return group_result
-    rows = _account_rows(identity)
-    for row in rows:
-        if row["status"] not in ("active", "pending", "paused", "past_due"):
-            continue
-        if row["provider"] != "developer":
-            provider_id = row["provider_subscription_id"]
-            if row["provider"] != "mercadopago" or not provider_id or not MP_ACCESS_TOKEN:
-                raise HTTPException(status_code=409, detail="This subscription requires provider cancellation")
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-                response = await client.put(f"{MP_API}/preapproval/{provider_id}",
-                    headers={"Authorization": f"Bearer {MP_ACCESS_TOKEN}"}, json={"status": "canceled"})
-            if response.status_code >= 400 or _normalize_mp_status(response.json().get("status")) != "canceled":
-                raise HTTPException(status_code=502, detail="Provider cancellation failed")
-        _update_by_checkout_ref(row["checkout_ref"], status="canceled")
-    if identity["developer"]:
-        # A marker also turns off initial early access when no subscription existed.
-        _save_checkout(checkout_ref=str(uuid.uuid4()), customer_ref=identity["id"], provider="developer",
-                       provider_subscription_id=None, checkout_id=None, email=identity["email"],
-                       plan="monthly", amount=0.0, status="canceled", checkout_url=None)
-    return _subscription_state(identity)
+    async with _checkout_locks.setdefault(identity["id"], asyncio.Lock()):
+        rows = _account_rows(identity)
+        if identity["developer"] and not any(r["provider"] == "mercadopago" and r["status"] in ("active", "pending", "paused", "past_due") for r in rows):
+            for row in rows:
+                if row["provider"] == "developer" and row["status"] in ("active", "pending", "paused", "past_due"):
+                    _update_by_checkout_ref(row["checkout_ref"], status="canceled")
+            _save_checkout(checkout_ref=str(uuid.uuid4()), customer_ref=identity["id"], provider="developer",
+                           provider_subscription_id=None, checkout_id=None, email=identity["email"],
+                           plan="monthly", amount=0.0, status="canceled", checkout_url=None)
+            return _subscription_state(identity)
+        if any(r["provider"] not in ("mercadopago", "developer") and r["status"] in ("active", "pending", "paused", "past_due") for r in rows):
+            raise HTTPException(409, detail={"code": "PROVIDER_CANCELLATION_REQUIRED"})
+        try:
+            async with asyncio.timeout(40.0):
+                return await _mp_cancel_account(identity, authorization)
+        except TimeoutError:
+            _billing_logger.warning("MP cancellation timed out; retry will verify provider state")
+            raise HTTPException(503, detail={"code": "MP_CANCELLATION_NOT_CONFIRMED"}) from None
 
 
 @router.get("/providers")
@@ -3522,6 +3819,8 @@ async def mercado_pago_webhook(request: Request):
                         "refunded": "inactive",
                         "charged_back": "inactive",
                     }.get(payment_status)
+                    if payment_status in ("refunded", "charged_back") and str(payment.get("id") or "") == data_id:
+                        await _mp_cancel_rpc("orb_mp_cancel_receipt_revoke", {"p_payment_id": data_id})
                     if checkout_ref and mapped:
                         _update_by_checkout_ref(checkout_ref, status=mapped)
 
