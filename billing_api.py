@@ -2915,6 +2915,8 @@ async def asaas_checkout_status(authorization:str|None=Header(default=None)):
 @router.post("/premium/asaas/checkout")
 async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
+    if _mp_shared_management.pilot(identity["id"],body.plan):
+        raise HTTPException(409,detail={"code":"USE_UNIFIED_CHECKOUT"})
     if _mp_shared_management.enabled() and not _asaas_pilot_checkout_enabled(identity,body.plan):
         ctx=await _mp_shared_management.context(identity["id"])
         try:
@@ -3824,11 +3826,45 @@ async def premium_set_provider_routing(body:ProviderRoutingRequest,authorization
     except _MPSharedReview as exc:
         raise _mp_management_error(exc) from None
 
+async def _mp_pilot_close_previous_checkout(actor):
+    # Fixed pilot account + exact prior checkout; never use a browser ID.
+    if not _mp_shared_management.pilot(actor,"individual"):
+        return
+    intent=os.getenv("ORB_MP_PILOT_PRIOR_ASAAS_INTENT","")
+    if not intent:
+        raise HTTPException(503,detail={"code":"PILOT_REVIEW_REQUIRED"})
+    fields={"p_actor":actor,"p_intent":str(uuid.UUID(intent))}
+    value=await _billing_rpc("orb_mp_v2_close_unpaid_asaas",fields)
+    if isinstance(value,dict) and value.get("closed") is True:
+        return
+    cid=_asaas_provider_id(value.get("checkoutId")) if isinstance(value,dict) else None
+    creds=_asaas_production_credentials()
+    if not cid or not creds:
+        raise HTTPException(409,detail={"code":"PILOT_ASAAS_CHECKOUT_REVIEW"})
+    # The provider refuses cancellation of an already paid checkout.
+    # Never mark local state closed on transport success alone.
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0),follow_redirects=False) as client:
+            r=await client.post(ASAAS_PRODUCTION_URL+"/checkouts/"+cid+"/cancel",
+                headers={"access_token":creds[0],"User-Agent":"OrbMusic/2.0","Accept":"application/json"})
+        if r.status_code not in (200,204):
+            _billing_logger.warning("Pilot prior checkout cancellation review HTTP=%s",r.status_code)
+    except httpx.HTTPError:
+        _billing_logger.warning("Pilot prior checkout cancellation response unavailable")
+    for _ in range(5):
+        value=await _billing_rpc("orb_mp_v2_close_unpaid_asaas",fields)
+        if isinstance(value,dict) and value.get("closed") is True:
+            return
+        await asyncio.sleep(.5)
+    raise HTTPException(409,detail={"code":"PILOT_ASAAS_CANCEL_PENDING"})
+
 @router.post("/premium/checkout")
 async def premium_unified_checkout(body:UnifiedCheckoutRequest,authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
     try:
         async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
+            if _mp_shared_management.pilot(identity["id"],body.plan):
+                await _mp_pilot_close_previous_checkout(identity["id"])
             return await _mp_shared_management.checkout(identity,authorization,body.plan)
     except _MPSharedReview as exc:
         raise _mp_management_error(exc) from None

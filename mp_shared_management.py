@@ -50,6 +50,11 @@ class Management:
     def sales(self):
         return self.enabled() and self.runtime.enabled() and os.getenv(SALES_KEY,"")==SALES_VALUE
 
+    def pilot(self, actor, tier):
+        return (self.enabled() and self.runtime.enabled() and tier=="individual"
+            and os.getenv("ORB_MP_INDIVIDUAL_PILOT","")=="APPROVED_INDIVIDUAL_PILOT"
+            and bool(actor) and actor==os.getenv("ORB_MP_INDIVIDUAL_PILOT_OWNER",""))
+
     def check_owner(self,identity):
         require(self.enabled(),"MANAGEMENT_DISABLED")
         require(identity.get("developer") is True,"OWNER_ONLY")
@@ -77,12 +82,16 @@ class Management:
             for t in CATALOG],"currency":"BRL"}
 
     async def context(self,actor):
-        return await self.rpc("orb_mp_v2_route_context",{"p_actor":actor_id(actor)})
+        ctx=await self.rpc("orb_mp_v2_route_context",{"p_actor":actor_id(actor)})
+        if self.pilot(actor,"individual"):
+            require(isinstance(ctx,dict),"CONTEXT_INVALID")
+            ctx={**ctx,"routing":{**routes(ctx.get("routing")),"individual":"mercadopago"}}
+        return ctx
 
-    async def mp(self,method,path,payload=None):
+    async def mp(self,method,path,payload=None,*,pilot=False):
         if method=="GET":
             return await self.runtime.mp_get(method,path,payload)
-        require((method=="POST" and path=="/preapproval" and self.sales())
+        require((method=="POST" and path=="/preapproval" and (self.sales() or pilot))
                 or (method=="PUT" and re.fullmatch(r"/preapproval/[A-Za-z0-9_-]{1,200}",path)
                     and payload=={"status":"cancelled"}),"PROVIDER_WRITE_DISABLED")
         require(bool(self.runtime.token),"MP_PROVIDER_NOT_CONFIGURED")
@@ -105,7 +114,8 @@ class Management:
         if provider=="asaas":
             require(self.asaas_ready(),"ASAAS_SALES_DISABLED")
             return await self.asaas_checkout(identity,authorization,tier)
-        require(self.sales(),"MP_SALES_DISABLED")
+        pilot=self.pilot(actor,tier)
+        require(self.sales() or pilot,"MP_SALES_DISABLED")
         snapshot=await self.rpc("orb_premium_v2_checkout_preflight",{"p_actor":actor})
         require(isinstance(snapshot,dict) and snapshot.get("hasMembership") is False
                 and snapshot.get("hasCourtesy") is False and snapshot.get("legacyLinks")==[],
@@ -119,8 +129,10 @@ class Management:
         item=Reservation(actor,actor_id(pending["id"]) if pending else actor,tier,ref,
                          pending is None,pending.get("subscriptionId") if pending else None)
         await self.runtime.legacy_preflight(item)
+        async def scoped_mp(method,path,payload=None):
+            return await self.mp(method,path,payload, pilot=True) if pilot else await self.mp(method,path,payload)
         return await create_or_resume(actor=actor,tier=tier,email=identity["email"],
-            back_url=self.back_url,reference=ref,owner_of=self.owner_of,rpc=self.rpc,mp=self.mp)
+            back_url=self.back_url,reference=ref,owner_of=self.owner_of,rpc=self.rpc,mp=scoped_mp)
 
     async def cancel(self,identity):
         # No sales dependency: cancellation remains available when new sales
