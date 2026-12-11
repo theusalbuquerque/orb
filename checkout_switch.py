@@ -1,18 +1,31 @@
 """Verified unpaid checkout switching. Never cancels an authorized or paid contract."""
-import asyncio
+import asyncio, logging
 import httpx
 from mp_shared_checkout import actor_id,reservation_from,verify_subscription,require
 class Switcher:
     def __init__(self,management,rpc,close_asaas):
         self.m,self.rpc,self.close_asaas=management,rpc,close_asaas
     async def no_charges(self,item):
-        require(await self.m.runtime.reconciler.invoices(item)==[],"SWITCH_PAYMENT_REVIEW")
-        data=await self.m.runtime.mp_get("GET","/v1/payments/search",{"external_reference":item.reference,"limit":1,"offset":0})
+        try:
+            invoices=await self.m.runtime.reconciler.invoices(item)
+        except httpx.HTTPStatusError as exc:
+            logging.getLogger("orb.billing.switch").warning("Switch invoice search HTTP=%s",exc.response.status_code)
+            raise
+        require(invoices==[],"SWITCH_PAYMENT_REVIEW")
+        try:
+            data=await self.m.runtime.mp_get("GET","/v1/payments/search",{"external_reference":item.reference,"limit":1,"offset":0})
+        except httpx.HTTPStatusError as exc:
+            logging.getLogger("orb.billing.switch").warning("Switch payment search HTTP=%s",exc.response.status_code)
+            raise
         require(data.get("results")==[] and isinstance(data.get("paging"),dict)
                 and type(data["paging"].get("total")) is int and data["paging"]["total"]==0,"SWITCH_PAYMENT_REVIEW")
     async def verify_closed(self,item):
         path="/preapproval/"+item.subscription_id
-        sub=await self.m.mp("GET",path)
+        try:
+            sub=await self.m.mp("GET",path)
+        except httpx.HTTPStatusError as exc:
+            logging.getLogger("orb.billing.switch").warning("Switch subscription read HTTP=%s",exc.response.status_code)
+            raise
         verify_subscription(item,sub)
         require(sub["status"] in ("cancelled","canceled"),"SWITCH_NOT_CANCELLED")
         await self.no_charges(item)
@@ -25,12 +38,18 @@ class Switcher:
         item=reservation_from(raw,actor,raw.get("tier"),self.m.owner_of)
         require(item.intent==intent and item.subscription_id is not None,"SWITCH_REVIEW_REQUIRED")
         path="/preapproval/"+item.subscription_id
-        sub=await self.m.mp("GET",path)
+        try:
+            sub=await self.m.mp("GET",path)
+        except httpx.HTTPStatusError as exc:
+            logging.getLogger("orb.billing.switch").warning("Switch subscription read HTTP=%s",exc.response.status_code)
+            raise
         verify_subscription(item,sub)
         require(sub["status"] in ("pending","cancelled","canceled"),"SWITCH_PAYMENT_REVIEW")
         await self.no_charges(item)
         if sub["status"]=="pending":
             try:await self.m.mp("PUT",path,{"status":"cancelled"})
+            except httpx.HTTPStatusError as exc:
+                logging.getLogger("orb.billing.switch").warning("Switch cancellation HTTP=%s",exc.response.status_code)
             except (httpx.HTTPError,TimeoutError,ValueError):pass
         await self.verify_closed(item)
         require(await self.rpc("orb_mp_v2_finish_unpaid_switch",{"p_actor":actor,"p_intent":intent,
