@@ -1521,7 +1521,7 @@ async def _verified_shared_entitlement(identity):
     if raw is None:
         return None
     try:
-        if not isinstance(raw,dict) or raw["userId"]!=actor or raw["provider"]!="asaas":
+        if not isinstance(raw,dict) or raw["userId"]!=actor or raw["provider"] not in ("asaas","mercadopago"):
             raise ValueError("identity/provider")
         tier=raw["tier"]
         if tier not in ("individual","duo","family") or type(raw["seats"]) is not int or raw["seats"]!={"individual":1,"duo":2,"family":7}[tier]:
@@ -1545,7 +1545,7 @@ async def _verified_shared_entitlement(identity):
     owner=role=="owner"
     recurring=owner and raw["status"]=="active"
     return {"userId":actor,"premium":True,"status":"active","developer":False,
-        "premiumPlan":"monthly","premiumSource":"billing","provider":"asaas",
+        "premiumPlan":"monthly","premiumSource":"billing","provider":raw["provider"],
         "groupSubscriptionId":gid,"planTier":tier,"planSeats":raw["seats"],"planRole":role,
         "billingActive":recurring,"cancelAtPeriodEnd":raw["status"]=="cancel_at_end",
         "amount":cents/100 if owner else 0.0,"currency":"BRL",
@@ -1882,6 +1882,10 @@ async def premium_plan_change_quote(body:PremiumPlanChangeQuoteRequest,authoriza
     if keep is not None and (len(set(keep))!=len(keep) or actor in keep
         or len(keep)>SANDBOX_TIERS[body.targetPlan]["seats"]-1):
         raise HTTPException(422,detail={"code":"INVALID_RETAINED_MEMBERS"})
+    if _mp_shared_management.enabled():
+        current=await _billing_rpc("orb_premium_v2_paid_entitlement",{"p_actor":actor})
+        if isinstance(current,dict) and current.get("provider")=="mercadopago":
+            raise HTTPException(409,detail={"code":"MP_PLAN_CHANGE_NOT_AVAILABLE"})
     # The database derives the price, receipt, owner and membership itself.
     # Preparing a draft neither schedules a plan change nor charges the card.
     value=await _billing_rpc("orb_premium_v2_quote_change",{"p_actor":actor,"p_target":body.targetPlan,
@@ -2911,6 +2915,13 @@ async def asaas_checkout_status(authorization:str|None=Header(default=None)):
 @router.post("/premium/asaas/checkout")
 async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authorization:str|None=Header(default=None)):
     identity=await _verified_identity(authorization)
+    if _mp_shared_management.enabled() and not _asaas_pilot_checkout_enabled(identity,body.plan):
+        ctx=await _mp_shared_management.context(identity["id"])
+        try:
+            if _mp_selected_provider(ctx,body.plan)!="asaas":
+                raise HTTPException(409,detail={"code":"USE_UNIFIED_CHECKOUT"})
+        except _MPSharedReview as exc:
+            raise _mp_management_error(exc) from None
     return await _create_production_checkout(identity,authorization,body.plan)
 
 def _asaas_activation_enabled():
@@ -3458,6 +3469,16 @@ async def _mp_cancel_status_receipts(identity):
 @router.post("/subscription/cancel")
 async def subscription_cancel(authorization: str | None = Header(default=None)):
     identity = await _verified_identity(authorization)
+    if _mp_shared_management.enabled():
+        try:
+            async with _checkout_locks.setdefault(identity["id"],asyncio.Lock()):
+                group_result=await _mp_shared_management.cancel(identity)
+        except _MPSharedReview as exc:
+            raise _mp_management_error(exc) from None
+        except (httpx.HTTPError,TimeoutError):
+            raise HTTPException(503,detail={"code":"MP_CANCELLATION_NOT_CONFIRMED"}) from None
+        if group_result is not None:
+            return group_result
     if _shared_entitlements_enabled() or _asaas_pilot_identity(identity) or await _pilot_group_member(identity):
         group_result=await _cancel_asaas_for_identity(identity)
         if group_result is not None:
@@ -3489,6 +3510,7 @@ async def providers():
     yearly_price = None
 
     return {
+        "unifiedBilling": _mp_shared_management.enabled(),
         "mercadoPago": {
             "configured": bool(MP_ACCESS_TOKEN),
             "webhookConfigured": bool(MP_WEBHOOK_SECRET),
@@ -3744,6 +3766,83 @@ async def checkout_status(checkout_ref: str = Query(..., min_length=32, max_leng
     }
 
 
+# Staged MP shared reconciliation; public checkout remains disabled.
+from mp_shared_runtime import Runtime as _MPSharedRuntime
+from mp_shared_checkout import CheckoutReview as _MPSharedReview
+_mp_shared_runtime = _MPSharedRuntime(
+    rpc=_billing_rpc, owner_of=_orb_signed_ref_owner,
+    activation_identity=_asaas_activation_identity, account_rows=_account_rows,
+    token=MP_ACCESS_TOKEN, webhook_secret=MP_WEBHOOK_SECRET)
+
+from mp_shared_management import Management as _MPSharedManagement, selected_provider as _mp_selected_provider
+_mp_shared_management = _MPSharedManagement(
+    runtime=_mp_shared_runtime,rpc=_billing_rpc,sign_reference=_orb_signed_checkout_ref,
+    owner_of=_orb_signed_ref_owner,asaas_checkout=_create_production_checkout,
+    asaas_ready=_asaas_sales_enabled,shared_released=_asaas_shared_launch_reached,
+    paid_projection=_verified_shared_entitlement,
+    back_url=PUBLIC_BASE_URL+"/api/billing/return/mercadopago")
+
+def _mp_management_error(exc):
+    code=str(exc)
+    # Only constant internal codes are returned, not upstream bodies.
+    if not code.isascii() or len(code)>80 or not all(c.isupper() or c.isdigit() or c=="_" for c in code):
+        code="MP_MANAGEMENT_REVIEW_REQUIRED"
+    status=403 if code in ("OWNER_ONLY","GROUP_OWNER_ONLY") else (503 if code.endswith("_DISABLED") or code.endswith("_UNAVAILABLE") else 409)
+    return HTTPException(status,detail={"code":code})
+
+class ProviderRoutingRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    revision:int=Field(ge=1,strict=True)
+    individual:Literal["asaas","mercadopago"]
+    duo:Literal["asaas","mercadopago"]
+    family:Literal["asaas","mercadopago"]
+
+class UnifiedCheckoutRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    plan:Literal["individual","duo","family"]
+
+@router.get("/premium/providers/catalog")
+async def premium_unified_catalog():
+    try:
+        return await _mp_shared_management.catalog()
+    except _MPSharedReview as exc:
+        raise _mp_management_error(exc) from None
+
+@router.get("/premium/providers/routing")
+async def premium_provider_routing(authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    try:
+        return await _mp_shared_management.get_routing(identity)
+    except _MPSharedReview as exc:
+        raise _mp_management_error(exc) from None
+
+@router.put("/premium/providers/routing")
+async def premium_set_provider_routing(body:ProviderRoutingRequest,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    try:
+        return await _mp_shared_management.set_routing(identity,body.revision,body.individual,body.duo,body.family)
+    except _MPSharedReview as exc:
+        raise _mp_management_error(exc) from None
+
+@router.post("/premium/checkout")
+async def premium_unified_checkout(body:UnifiedCheckoutRequest,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    try:
+        async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
+            return await _mp_shared_management.checkout(identity,authorization,body.plan)
+    except _MPSharedReview as exc:
+        raise _mp_management_error(exc) from None
+    except (httpx.HTTPError,TimeoutError):
+        raise HTTPException(503,detail={"code":"MP_CHECKOUT_REVIEW_REQUIRED"}) from None
+
+@router.on_event("startup")
+async def _start_mp_shared_reconciliation():
+    await _mp_shared_runtime.start()
+
+@router.on_event("shutdown")
+async def _stop_mp_shared_reconciliation():
+    await _mp_shared_runtime.stop()
+
 def _verify_mp_webhook(request: Request, data_id: str) -> None:
     if not MP_WEBHOOK_SECRET:
         raise HTTPException(status_code=503, detail="Mercado Pago webhook secret is not configured")
@@ -3790,6 +3889,15 @@ async def mercado_pago_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Missing Mercado Pago data id")
 
     _verify_mp_webhook(request, data_id)
+
+    # Persist before legacy dedup, otherwise an already seen resource could
+    # lose a subsequent payment or refund update. Disabled by default.
+    try:
+        await _mp_shared_runtime.accept(request,body)
+    except _MPSharedReview:
+        raise HTTPException(401,detail={"code":"MP_SHARED_INVALID_EVENT"}) from None
+    except (httpx.HTTPError,ValueError,TypeError):
+        raise HTTPException(503,detail={"code":"MP_SHARED_QUEUE_UNAVAILABLE"}) from None
 
     event_id = str(body.get("id") or f"{body.get('type')}:{data_id}:{body.get('action')}")
     with _db() as conn:
