@@ -21,7 +21,13 @@ class SwitchTests(unittest.IsolatedAsyncioTestCase):
     self.state="cancelled"
     return sub(self.state)
    return sub(self.state)
-  self.m=SimpleNamespace(runtime=SimpleNamespace(reconciler=SimpleNamespace(invoices=self.invoices),mp_get=self.payments),owner_of=lambda ref:A if ref==REFERENCE else None,mp=AsyncMock(side_effect=mp))
+  async def mp_get(method,path,params):
+   if path=="/authorized_payments/search":
+    self.assertEqual(params,{"preapproval_id":SID})
+    rows=await self.invoices()
+    return {"results":rows,"paging":{"total":len(rows)}}
+   return await self.payments(method,path,params)
+  self.m=SimpleNamespace(runtime=SimpleNamespace(mp_get=AsyncMock(side_effect=mp_get)),owner_of=lambda ref:A if ref==REFERENCE else None,mp=AsyncMock(side_effect=mp))
   self.rpc=AsyncMock(side_effect=lambda name,args:ctx() if name=="orb_mp_v2_switch_context" else True)
   self.s=Switcher(self.m,self.rpc,AsyncMock())
  async def test_cancellation_requires_remote_confirmation_and_empty_charges(self):

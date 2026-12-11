@@ -7,7 +7,11 @@ class Switcher:
         self.m,self.rpc,self.close_asaas=management,rpc,close_asaas
     async def no_charges(self,item):
         try:
-            invoices=await self.m.runtime.reconciler.invoices(item)
+            invoice_page=await self.m.runtime.mp_get("GET","/authorized_payments/search",{"preapproval_id":item.subscription_id})
+            require(invoice_page.get("results")==[] and isinstance(invoice_page.get("paging"),dict)
+                    and type(invoice_page["paging"].get("total")) is int and invoice_page["paging"]["total"]==0,
+                    "SWITCH_PAYMENT_REVIEW")
+            invoices=[]
         except httpx.HTTPStatusError as exc:
             logging.getLogger("orb.billing.switch").warning("Switch invoice search HTTP=%s",exc.response.status_code)
             raise
