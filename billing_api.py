@@ -1511,9 +1511,9 @@ async def _next_renewal_for_account(identity: dict[str, Any]) -> str | None:
 
 
 def _shared_entitlements_enabled():
-    # Do not enable before cancellation, reversal, checkout cutover and legacy
-    # conflict checks are implemented. Not a client-controlled setting.
-    return False
+    # Paid Asaas access and cancellation remain available even when new sales
+    # are paused. The owner has approved the production cutover.
+    return _asaas_cutover_active()
 
 async def _verified_shared_entitlement(identity):
     actor=str(uuid.UUID(identity["id"]))
@@ -1679,9 +1679,9 @@ def _quote_plan_change(current: str, target: str, paid_cents: int,
 # Kept fail-closed until the provider reconciliation, legacy subscription
 # conflict check and entitlement cutover have all been implemented and tested.
 def _group_mutations_enabled():
-    # Keep membership writes closed until actual paid entitlements and the
-    # commercial cutover are both enabled. No client/sandbox override.
-    return _asaas_sales_enabled() and _shared_entitlements_enabled()
+    # Existing pilot members retain management; public shared plan launch
+    # follows the already announced date, independently of sales pause.
+    return _shared_entitlements_enabled() and _asaas_shared_launch_reached()
 
 async def _group_candidate_eligible(identity):
     actor=str(uuid.UUID(identity["id"]))
@@ -2058,8 +2058,8 @@ async def read_plan_switch_journal(quote_id:uuid.UUID,authorization:str|None=Hea
     return await _plan_switch_journal(str(uuid.UUID(identity["id"])),quote_id,"read")
 
 def _premium_payment_policy():
-    # Target routing policy, NOT a production activation switch. Existing
-    # checkout continues until the Asaas production integration is certified.
+    sales = _asaas_sales_enabled()
+    cutover = _asaas_cutover_active()
     return {
         "newSubscriptionProvider": "asaas",
         "planChangeProvider": "asaas",
@@ -2067,11 +2067,11 @@ def _premium_payment_policy():
         "legacyRenewalsPreserved": True,
         "customerChoosesProvider": False,
         "customerChoosesPaymentMethod": True,
-        "asaasProductionReady": False,
+        "asaasProductionReady": sales,
         "asaasProductionCredentialsConfigured": _asaas_production_credentials() is not None,
-        "cutoverActive": False,
-        "currentNewSubscriptionProvider": "mercadopago",
-        "sharedProductionEnabled": False,
+        "cutoverActive": cutover,
+        "currentNewSubscriptionProvider": "asaas" if cutover else "mercadopago",
+        "sharedProductionEnabled": sales and _asaas_shared_launch_reached(),
         "cancellation": {
             "scope": "asaas",
             "ordinaryCancellation": "stop_renewal_keep_paid_period",
@@ -2093,7 +2093,7 @@ def _premium_payment_policy():
         },
         "methods": [
             {"id": "credit_card", "provider": "asaas", "renewal": "automatic",
-             "productionEnabled": False, "sandboxEnabled": _asaas_sandbox_ready()},
+             "productionEnabled": sales, "sandboxEnabled": _asaas_sandbox_ready()},
             {"id": "pix_automatic", "provider": "asaas", "renewal": "automatic",
              "productionEnabled": False, "sandboxEnabled": False},
             {"id": "pix", "provider": "asaas", "renewal": "manual",
@@ -2692,11 +2692,30 @@ async def asaas_pilot_offer(authorization:str|None=Header(default=None)):
             "currency":"BRL","provider":"asaas" if scoped else None,
             "publicSalesEnabled":_asaas_sales_enabled()}
 
+def _asaas_cutover_active():
+    # Explicit owner-approved deployment marker, distinct from the pause switch.
+    return os.getenv("ORB_ASAAS_PUBLIC_CUTOVER", "") == "APPROVED_ASAAS_CUTOVER"
+
 def _asaas_sales_enabled():
-    # Deliberate deployment gate: cannot be toggled by an app or env typo.
-    # Automatic activation, provider cancellation and client checkout flow must
-    # be certified together before enabling paid traffic.
-    return False
+    if not _asaas_cutover_active() or os.getenv("ORB_ASAAS_PUBLIC_SALES", "") != "APPROVED_PUBLIC_CREDIT_CARD":
+        return False
+    if not _asaas_production_credentials() or not MP_ACCESS_TOKEN:
+        return False
+    try:
+        _group_service_headers()
+    except HTTPException:
+        return False
+    return True
+
+def _asaas_shared_launch_reached():
+    from datetime import timedelta
+    # Retain the existing Android launch date, with one server-side Recife clock.
+    recife = timezone(timedelta(hours=-3))
+    return datetime.now(recife) >= datetime(2027, 1, 3, 7, 0, tzinfo=recife)
+
+def _asaas_public_plan_enabled(plan):
+    return _asaas_sales_enabled() and (plan == "individual" or
+        (plan in ("duo", "family") and _asaas_shared_launch_reached()))
 
 class AsaasProductionCheckoutRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -2792,14 +2811,17 @@ def _pilot_webhook_ready(hook):
         and hook.get("missingEvents")==[])
 
 async def _checkout_response_after_delivery(actor,intent_id,checkout_id,plan):
-    if not _asaas_sales_enabled():
-        # A provider-created checkout is not a charge. Never expose its URL
-        # until the exact authenticated CHECKOUT_CREATED delivery is durable.
+    # Preserve verified webhook delivery for ALL checkouts, including public sales.
+    # Brief bounded polling handles ordinary provider delivery latency; retry
+    # reuses the reserved checkout instead of creating another one.
+    for attempt in range(5):
         delivered=await _billing_rpc("orb_premium_v2_pilot_checkout_delivery",
             {"p_actor":actor,"p_intent":intent_id,"p_checkout_id":checkout_id})
-        if delivered is not True:
-            raise HTTPException(409,detail={"code":"ASAAS_PILOT_WEBHOOK_PENDING"})
-    return _production_checkout_response(actor,intent_id,checkout_id,plan)
+        if delivered is True:
+            return _production_checkout_response(actor,intent_id,checkout_id,plan)
+        if attempt < 4:
+            await asyncio.sleep(0.75)
+    raise HTTPException(409,detail={"code":"ASAAS_PILOT_WEBHOOK_PENDING"})
 
 def _checkout_within_reuse_window(intent, now=None):
     # Local age is only a conservative reuse boundary, NOT provider proof
@@ -2817,15 +2839,15 @@ def _checkout_within_reuse_window(intent, now=None):
         return False
 
 async def _create_production_checkout(identity,authorization,plan):
-    if not _asaas_sales_enabled() and not _asaas_pilot_checkout_enabled(identity,plan):
+    if not _asaas_public_plan_enabled(plan) and not _asaas_pilot_checkout_enabled(identity,plan):
         raise HTTPException(503,detail={"code":"ASAAS_SALES_DISABLED"})
     creds=_asaas_production_credentials()
     if not creds:
         raise HTTPException(503,detail={"code":"ASAAS_PRODUCTION_NOT_CONFIGURED"})
     actor=str(uuid.UUID(identity["id"]))
     async with _checkout_locks.setdefault(actor,asyncio.Lock()):
-        if not _asaas_sales_enabled():
-            await _require_pilot_readiness()
+        # Configuration checks are not bypassed by public launch approval.
+        await _require_pilot_readiness()
         await _asaas_checkout_preflight(identity,authorization)
         reservation=await _billing_rpc("orb_premium_v2_reserve_checkout",
             {"p_actor":actor,"p_tier":plan,"p_environment":"production"})
@@ -2892,9 +2914,8 @@ async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authori
     return await _create_production_checkout(identity,authorization,body.plan)
 
 def _asaas_activation_enabled():
-    # Production grants must not outpace the checkout cutover and canonical
-    # entitlement projection. Currently both gates are closed.
-    return _asaas_sales_enabled() and _shared_entitlements_enabled()
+    # A pause in new checkouts must never block paid receipts or renewals.
+    return _asaas_cutover_active() and _shared_entitlements_enabled()
 
 async def _asaas_activation_identity(owner_id):
     try:
@@ -3020,7 +3041,7 @@ async def subscription_checkout(body: SubscriptionCheckoutRequest, authorization
 
 
 async def _checkout_for_identity(body: SubscriptionCheckoutRequest, identity: dict[str, Any], authorization: str | None):
-    if _asaas_sales_enabled() or _asaas_pilot_identity(identity) or await _pilot_group_member(identity):
+    if _asaas_cutover_active() or _asaas_pilot_identity(identity) or await _pilot_group_member(identity):
         raise HTTPException(409,detail={"code":"USE_ASAAS_CHECKOUT"})
     courtesy = await _verified_courtesy_entitlement(authorization)
     if courtesy["premium"] and not identity["developer"]:
@@ -3475,7 +3496,7 @@ async def providers():
         "asaas": {
             "configured": bool(ASAAS_API_KEY),
             "sandboxReady": _asaas_sandbox_ready(),
-            "productionEnabled": False,
+            "productionEnabled": _asaas_sales_enabled(),
             "webhookConfigured": bool(ASAAS_WEBHOOK_TOKEN),
             "pixAutomatic": False,
             "note": (
@@ -3500,7 +3521,7 @@ async def providers():
                  "price": tier["cents"] / 100, "interval": "MONTHLY"}
                 for key, tier in SANDBOX_TIERS.items()
             ],
-            "sharedProductionEnabled": _asaas_sales_enabled() and _shared_entitlements_enabled(),
+            "sharedProductionEnabled": _asaas_sales_enabled() and _asaas_shared_launch_reached(),
         },
         "paymentPolicy": _premium_payment_policy(),
         "runtime": {
@@ -3610,7 +3631,7 @@ async def create_mercado_pago_checkout(body: CheckoutRequest, checkout_ref: str 
     # Both the old public endpoint and the authenticated compatibility route
     # must stop selling Mercado Pago contracts when the Asaas cutover is active.
     # Existing renewals, webhooks and cancellation are unaffected.
-    if _asaas_sales_enabled():
+    if _asaas_cutover_active():
         raise HTTPException(409,detail={"code":"USE_ASAAS_CHECKOUT"})
     if body.plan != "monthly":
         raise HTTPException(409, detail={"code": "BILLING_PLAN_RETIRED"})
