@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer"><title>Orb Premium | Forma de pagamento</title>
+<style>
+:root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color-scheme:light dark;--bg:#f7f7fb;--surface:#fff;--ink:#20212b;--muted:#646575;--line:#dcdce7;--accent:#5652a0;--accentbg:#e9e6ff}
+@media(prefers-color-scheme:dark){:root{--bg:#14141c;--surface:#20212b;--ink:#f2f0fa;--muted:#b9b8c9;--line:#414251;--accent:#d1caff;--accentbg:#383364}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);min-height:100svh;display:grid;place-items:center;padding:24px}main{width:min(100%,480px)}.brand{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:700;letter-spacing:.02em}.orb{width:28px;height:28px;border:5px solid var(--accent);border-radius:50%;display:inline-block}.surface{background:var(--surface);border:1px solid var(--line);border-radius:30px;margin-top:24px;padding:26px}h1{font-size:clamp(25px,5.6vw,32px);letter-spacing:-.04em;line-height:1.12;margin:16px 0 10px}p{line-height:1.55;font-size:14px;color:var(--muted);margin:8px 0}.plan{margin:24px 0;padding:18px;border-radius:22px;background:var(--accentbg)}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}#tier{font-size:17px;font-weight:650;margin:8px 0}#price{font-size:32px;font-weight:700;letter-spacing:-.04em}small{font-size:14px;color:var(--muted);font-weight:400}button{appearance:none;display:flex;align-items:center;gap:14px;width:100%;border:1px solid var(--line);border-radius:20px;padding:17px;margin:10px 0;background:var(--surface);color:var(--ink);text-align:left;cursor:pointer;font:inherit}button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}button:disabled{opacity:.55;cursor:default}.mark{display:grid;place-items:center;width:42px;height:42px;border-radius:14px;font-weight:800;background:#e5efff;color:#1459a4}.mp{background:#e3f5ff;color:#126d9c}.label{flex:1}.label strong{display:block}.label small{display:block;margin-top:4px}.arrow{color:var(--muted);font-size:20px}.secure{font-size:12px;text-align:center;margin:20px 6px 0}.status{min-height:24px;font-size:13px;color:var(--muted)}[hidden]{display:none!important}
+</style></head>
+<body><main><div class="brand"><span class="orb" aria-hidden="true"></span> ORB MUSIC</div><section class="surface" aria-labelledby="title"><span class="eyebrow">Orb Premium</span><h1 id="title">Escolha como assinar</h1><p>Selecione a plataforma que processará sua assinatura mensal.</p><div id="plan" class="plan" hidden><span class="eyebrow">Seu plano</span><div id="tier"></div><span id="price"></span><small> / mês</small><p id="seats"></p></div><div id="methods" hidden>
+<button id="asaas" hidden type="button"><span class="mark" aria-hidden="true">A</span><span class="label"><strong>Asaas</strong><small>Cartão de crédito recorrente</small></span><span class="arrow" aria-hidden="true">›</span></button>
+<button id="mercadopago" hidden type="button"><span class="mark mp" aria-hidden="true">MP</span><span class="label"><strong>Mercado Pago</strong><small>Cartão de crédito recorrente</small></span><span class="arrow" aria-hidden="true">›</span></button></div><p id="status" class="status" role="status" aria-live="polite">Verificando sua sessão…</p><p class="secure">Você será direcionado ao ambiente seguro do provedor escolhido. A assinatura só será ativada após confirmação do pagamento.</p><noscript><p>Ative o JavaScript e reabra a contratação pelo Orb.</p></noscript></section></main>
+<script>
+"use strict";
+const token=location.hash.slice(1);
+history.replaceState(null,"",location.pathname);
+const ids=["asaas","mercadopago"], $=id=>document.getElementById(id);
+const labels={individual:"Individual",duo:"Duo",family:"Família"};
+const endpoints={info:"/api/billing/premium/choose/details",choose:"/api/billing/premium/choose/submit"};
+const messages={SESSION_EXPIRED:"Sua sessão expirou. Volte ao Orb e toque em Assinar novamente.",PROVIDER_UNAVAILABLE_OR_PENDING:"O provedor não está disponível ou já existe um checkout pendente.",NO_PROVIDER_AVAILABLE:"Não há plataformas disponíveis para esse plano.",INVALID_SESSION:"Reabra esta página pelo aplicativo.",OTHER_PLAN_PENDING:"Existe uma contratação pendente para outro plano.",CHECKOUT_REVIEW_REQUIRED:"Uma contratação anterior precisa ser verificada."};
+let busy=false,allowed=[];
+async function api(path,body){
+ const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json"},body:JSON.stringify(body),credentials:"omit",cache:"no-store",redirect:"error",referrerPolicy:"no-referrer"});
+ const data=await r.json();
+ if(!r.ok)throw Error(data?.detail?.code||"UNAVAILABLE");
+ return data;
+}
+function showError(e){$("status").textContent=messages[e.message]||"Não foi possível continuar. Volte ao Orb e verifique sua assinatura antes de tentar novamente."}
+function buttons(){ids.forEach(id=>{$(id).hidden=!allowed.includes(id);$(id).disabled=busy})}
+async function init(){
+ try{
+  if(!/^[A-Za-z0-9_-]{43}$/.test(token))throw Error("INVALID_SESSION");
+  const d=await api(endpoints.info,{token});
+  if(!Object.hasOwn(labels,d.plan)||!Number.isInteger(d.amountCents)||!Array.isArray(d.providers))throw Error("UNAVAILABLE");
+  $("tier").textContent="Orb Premium "+labels[d.plan];
+  $("price").textContent=new Intl.NumberFormat("pt-BR",{style:"currency",currency:"BRL"}).format(d.amountCents/100);
+  $("seats").textContent=d.seats===1?"1 conta":d.seats+" contas";
+  allowed=d.providers.filter(x=>ids.includes(x));
+  $("plan").hidden=false;$("methods").hidden=false;buttons();
+  $("status").textContent=allowed.length?(d.locked?"Já existe uma contratação em andamento. Continue pelo mesmo provedor.":"Escolha uma plataforma para continuar."):"Nenhum provedor disponível neste momento.";
+ }catch(e){showError(e)}
+}
+async function select(provider){
+ if(busy||!allowed.includes(provider))return;
+ busy=true;buttons();$("status").textContent="Preparando seu checkout…";
+ try{
+  const d=await api(endpoints.choose,{token,provider});
+  const u=new URL(d.checkoutUrl);
+  const valid=u.protocol==="https:"&&!u.username&&!u.password&&!u.port&&!u.hash&&((provider==="asaas"&&u.hostname==="asaas.com"&&u.pathname==="/checkoutSession/show")||(provider==="mercadopago"&&["mercadopago.com.br","www.mercadopago.com.br"].includes(u.hostname)&&u.pathname==="/subscriptions/checkout"));
+  if(!valid)throw Error("UNAVAILABLE");
+  location.replace(u.href);
+ }catch(e){showError(e);allowed=[provider];busy=false;buttons()}
+}
+ids.forEach(id=>$(id).addEventListener("click",()=>select(id)));
+init();
+</script></body></html>

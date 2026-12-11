@@ -2924,6 +2924,13 @@ async def asaas_production_checkout(body: AsaasProductionCheckoutRequest,authori
                 raise HTTPException(409,detail={"code":"USE_UNIFIED_CHECKOUT"})
         except _MPSharedReview as exc:
             raise _mp_management_error(exc) from None
+    if _checkout_chooser.enabled() and not _asaas_pilot_checkout_enabled(identity,body.plan):
+        try:
+            options,_=await _checkout_chooser.options(identity["id"],body.plan)
+            if "asaas" not in options:
+                raise HTTPException(409,detail={"code":"USE_EXTERNAL_CHECKOUT"})
+        except _MPSharedReview as exc:
+            raise _mp_management_error(exc) from None
     return await _create_production_checkout(identity,authorization,body.plan)
 
 def _asaas_activation_enabled():
@@ -3513,6 +3520,7 @@ async def providers():
 
     return {
         "unifiedBilling": _mp_shared_management.enabled(),
+        "externalCheckout": _checkout_chooser.enabled(),
         "mercadoPago": {
             "configured": bool(MP_ACCESS_TOKEN),
             "webhookConfigured": bool(MP_WEBHOOK_SECRET),
@@ -3865,11 +3873,100 @@ async def premium_unified_checkout(body:UnifiedCheckoutRequest,authorization:str
         async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
             if _mp_shared_management.pilot(identity["id"],body.plan):
                 await _mp_pilot_close_previous_checkout(identity["id"])
+            if _checkout_chooser.enabled():
+                options,_=await _checkout_chooser.options(identity["id"],body.plan)
+                current=_mp_selected_provider(await _mp_shared_management.context(identity["id"]),body.plan)
+                if current not in options:
+                    raise HTTPException(409,detail={"code":"USE_EXTERNAL_CHECKOUT"})
             return await _mp_shared_management.checkout(identity,authorization,body.plan)
     except _MPSharedReview as exc:
         raise _mp_management_error(exc) from None
     except (httpx.HTTPError,TimeoutError):
         raise HTTPException(503,detail={"code":"MP_CHECKOUT_REVIEW_REQUIRED"}) from None
+
+from checkout_choice import Chooser as _CheckoutChooser
+from fastapi.responses import HTMLResponse as _ChoiceHTMLResponse, JSONResponse as _ChoiceJSONResponse
+from pathlib import Path as _ChoicePath
+import base64 as _choice_base64
+_choice_origin="https://orb-4mrh.onrender.com"
+_checkout_chooser=_CheckoutChooser(management=_mp_shared_management,rpc=_billing_rpc,
+    verify=_verified_identity,origin=_choice_origin)
+
+class ChoicePolicyRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    revision:int=Field(ge=1,strict=True)
+    individual:list[Literal["asaas","mercadopago"]]=Field(max_length=2)
+    duo:list[Literal["asaas","mercadopago"]]=Field(max_length=2)
+    family:list[Literal["asaas","mercadopago"]]=Field(max_length=2)
+
+class ChoiceTokenRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    token:str=Field(min_length=43,max_length=43,pattern=r"^[A-Za-z0-9_-]{43}$")
+
+class ChoiceSubmitRequest(ChoiceTokenRequest):
+    provider:Literal["asaas","mercadopago"]
+
+def _choice_json(value):
+    return _ChoiceJSONResponse(value,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"})
+
+def _choice_browser_origin(request):
+    if request.headers.get("origin")!=_choice_origin or request.headers.get("sec-fetch-site") not in (None,"same-origin"):
+        raise HTTPException(403,detail={"code":"INVALID_SESSION"})
+
+@router.get("/premium/choice/catalog")
+async def premium_choice_catalog(authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    try:return _choice_json(await _checkout_chooser.catalog(identity))
+    except _MPSharedReview as exc:raise _mp_management_error(exc) from None
+
+@router.get("/premium/choice/policy")
+async def premium_choice_policy(authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    try:return _choice_json(await _checkout_chooser.owner_settings(identity))
+    except _MPSharedReview as exc:raise _mp_management_error(exc) from None
+
+@router.put("/premium/choice/policy")
+async def premium_choice_set_policy(body:ChoicePolicyRequest,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    try:return _choice_json(await _checkout_chooser.save(identity,body.model_dump()))
+    except _MPSharedReview as exc:raise _mp_management_error(exc) from None
+
+@router.post("/premium/choice/session")
+async def premium_choice_session(body:UnifiedCheckoutRequest,authorization:str|None=Header(default=None)):
+    identity=await _verified_identity(authorization)
+    try:
+        async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
+            return _choice_json(await _checkout_chooser.create(identity,authorization,body.plan))
+    except _MPSharedReview as exc:raise _mp_management_error(exc) from None
+    except (httpx.HTTPError,TimeoutError):raise HTTPException(503,detail={"code":"CHOOSER_UNAVAILABLE"}) from None
+
+@router.get("/premium/choose",response_class=_ChoiceHTMLResponse)
+async def premium_choice_page():
+    if not _checkout_chooser.enabled():raise HTTPException(503,detail={"code":"CHOOSER_DISABLED"})
+    page=_ChoicePath(__file__).with_name("checkout_choice.html").read_text(encoding="utf-8")
+    script=page.split("<script>",1)[1].split("</script>",1)[0]
+    digest=_choice_base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    return _ChoiceHTMLResponse(page,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer",
+        "X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY",
+        "Content-Security-Policy":"default-src 'none'; script-src 'sha256-"+digest+"'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"})
+
+@router.post("/premium/choose/details")
+async def premium_choice_details(body:ChoiceTokenRequest,request:Request):
+    _choice_browser_origin(request)
+    try:
+        async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
+            return _choice_json(await _checkout_chooser.describe(body.token))
+    except _MPSharedReview as exc:raise _mp_management_error(exc) from None
+    except (httpx.HTTPError,TimeoutError):raise HTTPException(503,detail={"code":"CHOOSER_UNAVAILABLE"}) from None
+
+@router.post("/premium/choose/submit")
+async def premium_choice_submit(body:ChoiceSubmitRequest,request:Request):
+    _choice_browser_origin(request)
+    try:
+        async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
+            return _choice_json(await _checkout_chooser.choose(body.token,body.provider))
+    except _MPSharedReview as exc:raise _mp_management_error(exc) from None
+    except (httpx.HTTPError,TimeoutError):raise HTTPException(503,detail={"code":"CHECKOUT_REVIEW_REQUIRED"}) from None
 
 @router.on_event("startup")
 async def _start_mp_shared_reconciliation():

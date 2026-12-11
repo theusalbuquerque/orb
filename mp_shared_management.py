@@ -104,13 +104,17 @@ class Management:
             require(isinstance(value,dict),"PROVIDER_RESPONSE_INVALID")
             return value
 
-    async def checkout(self,identity,authorization,tier):
+    async def checkout(self,identity,authorization,tier,*,chosen_provider=None):
         require(self.enabled(),"MANAGEMENT_DISABLED")
         require(identity.get("developer") is False,"USE_SANDBOX_FOR_DEVELOPER")
         actor=actor_id(identity.get("id"));plan(tier)
         require(tier=="individual" or self.shared_released(),"SHARED_NOT_RELEASED")
         context=await self.context(actor)
         provider=selected_provider(context,tier)
+        if chosen_provider is not None:
+            require(chosen_provider in PROVIDERS,"INVALID_PROVIDER")
+            require(context["openIntent"] is None or provider==chosen_provider,"CHECKOUT_ALREADY_OPEN")
+            provider=chosen_provider
         if provider=="asaas":
             require(self.asaas_ready(),"ASAAS_SALES_DISABLED")
             return await self.asaas_checkout(identity,authorization,tier)
