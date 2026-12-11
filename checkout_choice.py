@@ -47,12 +47,13 @@ class Session:
     chosen:str|None=None
 
 class Chooser:
-    def __init__(self, *, management, rpc, verify, origin, clock=time.monotonic):
+    def __init__(self, *, management, rpc, verify, origin, clock=time.monotonic, switcher=None):
         self.management=management;self.rpc=rpc;self.verify=verify;self.clock=clock
         self.origin=origin.rstrip("/")
         u=urlsplit(self.origin)
         require(u.scheme=="https" and u.netloc=="orb-4mrh.onrender.com" and not u.path and not u.query and not u.fragment,"INVALID_ORIGIN")
         self.sessions={}
+        self.switcher=switcher
     def enabled(self):
         return self.management.enabled() and os.getenv("ORB_PAYMENT_CHOOSER","")=="APPROVED_EXTERNAL_CHOOSER"
     async def settings(self):
@@ -99,7 +100,7 @@ class Chooser:
         actor=actor_id(identity["id"]);plan(tier)
         require(isinstance(authorization,str) and authorization.lower().startswith("bearer "),"INVALID_SESSION")
         options,_=await self.options(actor,tier)
-        require(bool(options),"NO_PROVIDER_AVAILABLE")
+        require(bool(options) or (self.switcher is not None and await self.can_switch(actor,tier)),"NO_PROVIDER_AVAILABLE")
         self.prune()
         # Bound memory and invalidate old unused sessions for the same account.
         for k,v in list(self.sessions.items()):
@@ -124,6 +125,26 @@ class Chooser:
         user=await self.verify(s.authorization)
         require(user.get("developer") is False and user.get("id")==s.actor,"INVALID_SESSION")
         return user
+    async def can_switch(self,actor,tier):
+        if self.switcher is None:return False
+        ctx=await self.management.context(actor)
+        pending=ctx.get("openIntent")
+        if not isinstance(pending,dict) or pending.get("tier")!=tier or pending.get("state")!="created":return False
+        return any(p!=pending.get("provider") for p in self.available(actor,tier,await self.settings()))
+    async def switch(self,token):
+        s=self.get(token)
+        async with s.lock:
+            await self.identity(s)
+            require(await self.can_switch(s.actor,s.tier),"SWITCH_NOT_AVAILABLE")
+            ctx=await self.management.context(s.actor)
+            pending=ctx.get("openIntent")
+            require(isinstance(pending,dict) and pending.get("tier")==s.tier,"SWITCH_REVIEW_REQUIRED")
+            await self.switcher.close(s.actor,pending)
+            options,locked=await self.options(s.actor,s.tier)
+            require(not locked and bool(options),"SWITCH_REVIEW_REQUIRED")
+            s.chosen=None
+            return {"closed":True,"providers":options}
+
     async def describe(self,token):
         s=self.get(token)
         async with s.lock:
@@ -131,7 +152,8 @@ class Chooser:
             available,locked=await self.options(s.actor,s.tier)
             if s.chosen:available=[p for p in available if p==s.chosen]
             return {"plan":s.tier,"amountCents":plan(s.tier)[0],"seats":plan(s.tier)[1],
-                "providers":available,"locked":locked or s.chosen is not None}
+                "providers":available,"locked":locked or s.chosen is not None,
+                "canSwitch":await self.can_switch(s.actor,s.tier)}
     async def choose(self,token,provider):
         s=self.get(token)
         require(provider in PROVIDERS,"INVALID_PROVIDER")

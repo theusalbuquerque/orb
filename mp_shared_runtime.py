@@ -30,7 +30,7 @@ class Runtime:
 
     async def mp_get(self,method,path,params=None):
         require(method=="GET" and isinstance(path,str) and (
-            path=="/authorized_payments/search" or path=="/preapproval/search"
+            path=="/authorized_payments/search" or path=="/preapproval/search" or path=="/v1/payments/search"
             or re.fullmatch(r"/preapproval/[A-Za-z0-9_-]{1,200}",path)
             or re.fullmatch(r"/(?:authorized_payments|v1/payments)/[0-9]{1,30}",path)),
             "INVALID_PROVIDER_READ")
@@ -56,6 +56,16 @@ class Runtime:
         require(not snapshot["hasCourtesy"] and not snapshot["legacyLinks"]
             and not any(row["provider"]=="mercadopago" for row in self.account_rows(identity)),
             "LEGACY_CONFLICT")
+        from checkout_switch import Switcher
+        # Skip only a previously verified unpaid cancellation, after fresh
+        # provider checks of contract, invoices and payments.
+        class ReadOnly:
+            runtime=self
+            owner_of=staticmethod(self.owner_of)
+            async def mp(inner,method,path,params=None):
+                return await self.mp_get(method,path,params)
+        switcher=Switcher(ReadOnly(),self.rpc,None)
+        closed={i.subscription_id:i for i in await switcher.history(item.actor)}
         offset=0
         for _ in range(10):
             page=await self.mp_get("GET","/preapproval/search",
@@ -68,6 +78,10 @@ class Runtime:
                 if row.get("id")==item.subscription_id:
                     # Full read is validated again just before activation.
                     require(row.get("external_reference")==item.reference,"REFERENCE_MISMATCH")
+                    continue
+                previous=closed.get(row.get("id"))
+                if previous is not None and row.get("external_reference")==previous.reference:
+                    await switcher.verify_closed(previous)
                     continue
                 reason=str(row.get("reason") or "")
                 require(bool(reason) and "orb premium" not in reason.casefold()

@@ -2750,6 +2750,7 @@ async def _asaas_assert_no_legacy_contract(identity, snapshot):
     if snapshot["legacyLinks"] or any(row["provider"]=="mercadopago" for row in _account_rows(identity)):
         raise HTTPException(409,detail={"code":"LEGACY_CONTRACT_REVIEW_REQUIRED"})
     try:
+        closed={i.subscription_id:i for i in await _checkout_switcher.history(actor)}
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0,connect=3.0)) as client:
             offset=0
             for _ in range(10):
@@ -2763,9 +2764,13 @@ async def _asaas_assert_no_legacy_contract(identity, snapshot):
                     raise ValueError("invalid legacy page")
                 # Unknown product label is treated as a conflict; do not rely on
                 # email alone to grant entitlement, only to block a risky purchase.
-                if any(not row.get("reason") or "orb premium" in str(row["reason"]).casefold() or
-                    _orb_signed_ref_owner(str(row.get("external_reference") or ""))==actor for row in rows):
-                    raise HTTPException(409,detail={"code":"LEGACY_CONTRACT_REVIEW_REQUIRED"})
+                for row in rows:
+                    item=closed.get(row.get("id"))
+                    if item is not None and row.get("external_reference")==item.reference:
+                        await _checkout_switcher.verify_closed(item)
+                        continue
+                    if not row.get("reason") or "orb premium" in str(row["reason"]).casefold() or _orb_signed_ref_owner(str(row.get("external_reference") or ""))==actor:
+                        raise HTTPException(409,detail={"code":"LEGACY_CONTRACT_REVIEW_REQUIRED"})
                 offset+=len(rows)
                 paging=data.get("paging")
                 total=paging.get("total") if isinstance(paging,dict) else None
@@ -3841,6 +3846,9 @@ async def _mp_pilot_close_previous_checkout(actor):
     intent=os.getenv("ORB_MP_PILOT_PRIOR_ASAAS_INTENT","")
     if not intent:
         raise HTTPException(503,detail={"code":"PILOT_REVIEW_REQUIRED"})
+    await _choice_close_asaas(actor,intent)
+
+async def _choice_close_asaas(actor,intent):
     fields={"p_actor":actor,"p_intent":str(uuid.UUID(intent))}
     value=await _billing_rpc("orb_mp_v2_close_unpaid_asaas",fields)
     if isinstance(value,dict) and value.get("closed") is True:
@@ -3885,12 +3893,14 @@ async def premium_unified_checkout(body:UnifiedCheckoutRequest,authorization:str
         raise HTTPException(503,detail={"code":"MP_CHECKOUT_REVIEW_REQUIRED"}) from None
 
 from checkout_choice import Chooser as _CheckoutChooser
+from checkout_switch import Switcher as _CheckoutSwitcher
 from fastapi.responses import HTMLResponse as _ChoiceHTMLResponse, JSONResponse as _ChoiceJSONResponse
 from pathlib import Path as _ChoicePath
 import base64 as _choice_base64
 _choice_origin="https://orb-4mrh.onrender.com"
+_checkout_switcher=_CheckoutSwitcher(_mp_shared_management,_billing_rpc,_choice_close_asaas)
 _checkout_chooser=_CheckoutChooser(management=_mp_shared_management,rpc=_billing_rpc,
-    verify=_verified_identity,origin=_choice_origin)
+    verify=_verified_identity,origin=_choice_origin,switcher=_checkout_switcher)
 
 class ChoicePolicyRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
@@ -3967,6 +3977,30 @@ async def premium_choice_submit(body:ChoiceSubmitRequest,request:Request):
             return _choice_json(await _checkout_chooser.choose(body.token,body.provider))
     except _MPSharedReview as exc:raise _mp_management_error(exc) from None
     except (httpx.HTTPError,TimeoutError):raise HTTPException(503,detail={"code":"CHECKOUT_REVIEW_REQUIRED"}) from None
+
+@router.post("/premium/choose/switch")
+async def premium_choice_switch(body:ChoiceTokenRequest,request:Request):
+    _choice_browser_origin(request)
+    try:
+        async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
+            return _choice_json(await _checkout_chooser.switch(body.token))
+    except _MPSharedReview as exc:raise _mp_management_error(exc) from None
+    except (httpx.HTTPError,TimeoutError):raise HTTPException(503,detail={"code":"SWITCH_REVIEW_REQUIRED"}) from None
+
+@router.on_event("startup")
+async def _close_authorized_pilot_checkout():
+    # Explicitly authorized one-time closure of an exact old test intent,
+    # never any later checkout. Repeat startup is idempotent.
+    actor=os.getenv("ORB_MP_CLOSE_TEST_ACTOR","")
+    intent=os.getenv("ORB_MP_CLOSE_TEST_INTENT","")
+    if not actor or not intent or not _checkout_chooser.enabled():return
+    try:
+        async with asyncio.timeout(30):
+            raw=await _billing_rpc("orb_mp_v2_switch_context",{"p_actor":str(uuid.UUID(actor)),"p_intent":str(uuid.UUID(intent))})
+            if raw.get("verifiedClosed") is not True:await _checkout_switcher.close_mp(actor,intent)
+        _billing_logger.info("Authorized test checkout closure verified")
+    except Exception as exc:
+        _billing_logger.warning("Authorized test checkout closure deferred type=%s",type(exc).__name__)
 
 @router.on_event("startup")
 async def _start_mp_shared_reconciliation():
