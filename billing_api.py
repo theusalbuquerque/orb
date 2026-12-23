@@ -5231,7 +5231,7 @@ async def token_sandbox_check():
         sid=await orb_token.subscribe(sandbox=True,key=ASAAS_API_KEY,details={
             "number":"4539656048392220","ccv":"123","expiryMonth":"12","expiryYear":"2032",
             "holderName":"Teste Orb Sandbox","email":"orb-test@example.com","cpfCnpj":"24971563792",
-            "postalCode":"89223005","addressNumber":"10","phone":"11999999999"},
+            "postalCode":"89223005","addressNumber":"10","phone":"4738011234"},
             ip="192.0.2.1",cents=697,tier="individual",reference=ref,reserve=reserve)
         async with httpx.AsyncClient(base_url=ASAAS_SANDBOX_URL+"/",timeout=20,
                 headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/2.0"}) as c:
@@ -5248,7 +5248,7 @@ async def _sandbox_token_smoke():
         try:
             with _sandbox_db() as db:
                 db.execute("CREATE TABLE IF NOT EXISTS orb_sandbox_checks (name TEXT PRIMARY KEY)")
-                run=db.execute("INSERT OR IGNORE INTO orb_sandbox_checks VALUES ('card_v1')").rowcount
+                run=db.execute("INSERT OR IGNORE INTO orb_sandbox_checks VALUES ('card_v2')").rowcount
         except Exception:
             logging.warning("OrbTokenSandbox db unavailable")
             return

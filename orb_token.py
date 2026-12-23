@@ -48,13 +48,21 @@ async def subscribe(*,sandbox,key,details,ip,cents,tier,reference,reserve,transp
         async def post(path,payload,reason):
             try:
                 response=await client.post(path,json=payload)
+                if sandbox and response.status_code not in (200,201):
+                    import logging
+                    try:
+                        code=response.json()["errors"][0]["code"]
+                        if not re.fullmatch("[a-zA-Z_]{1,60}",code): code="other"
+                    except Exception:
+                        code="unknown"
+                    logging.warning("OrbTokenSandbox upstream=%s code=%s",response.status_code,code)
                 check(response.status_code in (200,201),reason)
                 result=response.json()
                 check(isinstance(result,dict),reason)
                 return result
             except (httpx.HTTPError,ValueError):
                 raise PaymentError(reason) from None
-        customer=(await post("customers",{**owner,"externalReference":reference,
+        customer=(await post("customers",{"name":owner["name"],"cpfCnpj":owner["cpfCnpj"],"externalReference":reference,
             "notificationDisabled":True},"CUSTOMER_REJECTED")).get("id")
         check(isinstance(customer,str) and re.fullmatch("cus_[A-Za-z0-9_-]{1,100}",customer),"CUSTOMER_REJECTED")
         result=await post("creditCard/tokenizeCreditCard",dict(customer=customer,creditCard=card,
