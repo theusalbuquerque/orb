@@ -2888,7 +2888,7 @@ async def _create_production_checkout(identity,authorization,plan):
             # Never blindly recreate an ambiguous checkout. A verified existing
             # checkout may be reused only while its original time window is open.
             checkout_id=_asaas_provider_id(reservation.get("checkoutId"))
-            if checkout_id and _checkout_within_reuse_window(reservation):
+            if checkout_id and not checkout_id.startswith('card_') and _checkout_within_reuse_window(reservation):
                 return await _checkout_response_after_delivery(actor,intent_id,checkout_id,plan)
             raise HTTPException(409,detail={"code":"ASAAS_CHECKOUT_REVIEW_REQUIRED"})
         try:
@@ -3966,12 +3966,12 @@ async def premium_choice_session(body:UnifiedCheckoutRequest,authorization:str|N
     except (httpx.HTTPError,TimeoutError):raise HTTPException(503,detail={"code":"CHOOSER_UNAVAILABLE"}) from None
 
 @router.get("/premium/choose",response_class=_ChoiceHTMLResponse)
-async def premium_choice_page():
+async def premium_choice_page(request:Request):
     if not _checkout_chooser.enabled():raise HTTPException(503,detail={"code":"CHOOSER_DISABLED"})
     page=_ChoicePath(__file__).with_name("checkout_choice.html").read_text(encoding="utf-8")
     script=page.split("<script>",1)[1].split("</script>",1)[0]
     digest=_choice_base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
-    return _ChoiceHTMLResponse(page,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer",
+    return _ChoiceHTMLResponse(page,headers={"X-Orb-Direct-Card":"available" if _direct_card_ready(request) else "unavailable","Cache-Control":"no-store","Referrer-Policy":"no-referrer",
         "X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY",
         "Content-Security-Policy":"default-src 'none'; script-src 'sha256-"+digest+"'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"})
 
@@ -3980,7 +3980,9 @@ async def premium_choice_details(body:ChoiceTokenRequest,request:Request):
     _choice_browser_origin(request)
     try:
         async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
-            return _choice_json(await _checkout_chooser.describe(body.token))
+            info=await _checkout_chooser.describe(body.token)
+            info["directCard"]=not info["locked"] and "asaas" in info["providers"] and _direct_card_ready(request)
+            return _choice_json(info)
     except _MPSharedReview as exc:raise _mp_management_error(exc) from None
     except (httpx.HTTPError,TimeoutError):raise HTTPException(503,detail={"code":"CHOOSER_UNAVAILABLE"}) from None
 
@@ -5218,39 +5220,79 @@ async def billing_return(provider: str, result: str | None = None):
         "message": "Pagamento processado. Você já pode voltar ao Orb.",
     }
 
-# Integration fixture uses the isolated Asaas sandbox and synthetic test data only.
-async def token_sandbox_check():
-    import orb_token
-    if not _asaas_sandbox_ready() or not ASAAS_API_KEY.startswith("$aact_hmlg_"):
-        logging.warning("OrbTokenSandbox disabled")
-        return
-    ref="orb-test-"+str(uuid.uuid4())
-    async def reserve():
-        return ref
-    try:
-        sid=await orb_token.subscribe(sandbox=True,key=ASAAS_API_KEY,details={
-            "number":"4539656048392220","ccv":"123","expiryMonth":"12","expiryYear":"2032",
-            "holderName":"Teste Orb Sandbox","email":"orb-test@example.com","cpfCnpj":"24971563792",
-            "postalCode":"89223005","addressNumber":"10","phone":"4738011234"},
-            ip="192.0.2.1",cents=697,tier="individual",reference=ref,reserve=reserve)
-        async with httpx.AsyncClient(base_url=ASAAS_SANDBOX_URL+"/",timeout=20,
-                headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/2.0"}) as c:
-            r=await c.delete("subscriptions/"+sid)
-            logging.warning("OrbTokenSandbox subscribed cleanup=%s",r.status_code)
-    except orb_token.PaymentError as exc:
-        logging.warning("OrbTokenSandbox %s",str(exc))
-    except Exception as exc:
-        logging.warning("OrbTokenSandbox %s",type(exc).__name__)
+import orb_token
 
-@router.on_event("startup")
-async def _sandbox_token_smoke():
-    if datetime.now(timezone.utc)<datetime(2026,12,24,0,30,tzinfo=timezone.utc):
+def _direct_card_ready(request):
+    if os.getenv("ORB_DISABLE_TOKENIZED_CARD")=="1" or not _asaas_sales_enabled() or not _asaas_production_credentials():
+        return False
+    try:
+        orb_token.client_ip(request)
+        return True
+    except orb_token.PaymentError:
+        return False
+
+@router.post("/premium/choose/card", include_in_schema=False)
+async def premium_choice_card(request:Request):
+    # No Pydantic validation of payment fields: never reflect cardholder input in a 422.
+    _choice_browser_origin(request)
+    if not _direct_card_ready(request):
+        raise HTTPException(503,detail={"code":"CARD_UNAVAILABLE"})
+    if request.headers.get("content-type","").split(";")[0].lower()!="application/json":
+        raise HTTPException(415)
+    raw=bytearray()
+    async for chunk in request.stream():
+        if len(raw)+len(chunk)>4096: raise HTTPException(413)
+        raw.extend(chunk)
+    try:
+        import json
+        payload=json.loads(raw)
+        raw.clear()
+        if not isinstance(payload,dict) or payload.get("confirm") is not True:
+            raise ValueError()
+        session=_checkout_chooser.get(payload.get("token"))
+    except (ValueError,TypeError,_MPSharedReview):
+        raise HTTPException(400,detail={"code":"INVALID_SESSION"}) from None
+    async with session.lock:
+        actor=session.actor
+        tier=session.tier
+        cents=_sandbox_tier(tier)["cents"]
+        if (session.chosen is not None or payload.get("tier")!=tier or payload.get("cents")!=cents
+            or not _asaas_public_plan_enabled(tier) or not _mp_shared_management.enabled()):
+            raise HTTPException(409,detail={"code":"CARD_UNAVAILABLE"})
         try:
-            with _sandbox_db() as db:
-                db.execute("CREATE TABLE IF NOT EXISTS orb_sandbox_checks (name TEXT PRIMARY KEY)")
-                run=db.execute("INSERT OR IGNORE INTO orb_sandbox_checks VALUES ('card_v2')").rowcount
+            identity=await _checkout_chooser.identity(session)
+            providers,locked=await _checkout_chooser.options(actor,tier)
+            if locked or "asaas" not in providers or identity.get("developer") is not False:
+                raise HTTPException(409,detail={"code":"CARD_UNAVAILABLE"})
+            ip=orb_token.client_ip(request)
+            async with _checkout_locks.setdefault(actor,asyncio.Lock()):
+                await _require_pilot_readiness()
+                pre=await _asaas_checkout_preflight(identity,session.authorization)
+                if pre.get("openIntent") is not None:
+                    raise HTTPException(409,detail={"code":"CHECKOUT_ALREADY_OPEN"})
+                if await _billing_rpc("orb_card_attempt_v1",{"p_actor":actor,"p_address":hashlib.sha256(ip.encode()).hexdigest()}) is not True:
+                    raise HTTPException(429,detail={"code":"CARD_LIMIT"})
+                intent=None
+                async def reserve():
+                    nonlocal intent
+                    await _checkout_chooser.identity(session)
+                    if not _asaas_public_plan_enabled(tier):
+                        raise orb_token.PaymentError("CARD_UNAVAILABLE")
+                    session.chosen="asaas"
+                    record=await _billing_rpc("orb_premium_v2_reserve_checkout",
+                        {"p_actor":actor,"p_tier":tier,"p_environment":"production"})
+                    if not isinstance(record,dict) or record.get("created") is not True or record.get("amountCents")!=cents:
+                        raise orb_token.PaymentError("SUBSCRIPTION_REVIEW_REQUIRED")
+                    intent=str(uuid.UUID(record["id"]))
+                    return intent
+                sid=await orb_token.subscribe(sandbox=False,key=_asaas_production_credentials()[0],
+                    details=payload.get("details"),ip=ip,cents=cents,tier=tier,reference=session.id,reserve=reserve)
+                bound=await _billing_rpc("orb_bind_token_subscription",{"p_actor":actor,"p_intent":intent,"p_sid":sid})
+                if bound is not True: raise orb_token.PaymentError("SUBSCRIPTION_REVIEW_REQUIRED")
+                return _choice_json({"status":"awaiting_payment_confirmation"})
+        except orb_token.PaymentError as error:
+            raise HTTPException(409,detail={"code":str(error)}) from None
+        except HTTPException:
+            raise
         except Exception:
-            logging.warning("OrbTokenSandbox db unavailable")
-            return
-        if run:
-            asyncio.create_task(token_sandbox_check())
+            raise HTTPException(503,detail={"code":"SUBSCRIPTION_REVIEW_REQUIRED"}) from None
