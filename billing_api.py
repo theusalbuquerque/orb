@@ -5217,3 +5217,40 @@ async def billing_return(provider: str, result: str | None = None):
         "result": result or "returned",
         "message": "Pagamento processado. Você já pode voltar ao Orb.",
     }
+
+# Integration fixture uses the isolated Asaas sandbox and synthetic test data only.
+async def token_sandbox_check():
+    import orb_token
+    if not _asaas_sandbox_ready() or not ASAAS_API_KEY.startswith("$aact_hmlg_"):
+        logging.warning("OrbTokenSandbox disabled")
+        return
+    ref="orb-test-"+str(uuid.uuid4())
+    async def reserve():
+        return ref
+    try:
+        sid=await orb_token.subscribe(sandbox=True,key=ASAAS_API_KEY,details={
+            "number":"4539656048392220","ccv":"123","expiryMonth":"12","expiryYear":"2032",
+            "holderName":"Teste Orb Sandbox","email":"orb-test@example.com","cpfCnpj":"24971563792",
+            "postalCode":"89223005","addressNumber":"10","phone":"11999999999"},
+            ip="192.0.2.1",cents=697,tier="individual",reference=ref,reserve=reserve)
+        async with httpx.AsyncClient(base_url=ASAAS_SANDBOX_URL+"/",timeout=20,
+                headers={"access_token":ASAAS_API_KEY,"User-Agent":"OrbMusic/2.0"}) as c:
+            r=await c.delete("subscriptions/"+sid)
+            logging.warning("OrbTokenSandbox subscribed cleanup=%s",r.status_code)
+    except orb_token.PaymentError as exc:
+        logging.warning("OrbTokenSandbox %s",str(exc))
+    except Exception as exc:
+        logging.warning("OrbTokenSandbox %s",type(exc).__name__)
+
+@router.on_event("startup")
+async def _sandbox_token_smoke():
+    if datetime.now(timezone.utc)<datetime(2026,12,24,0,30,tzinfo=timezone.utc):
+        try:
+            with _sandbox_db() as db:
+                db.execute("CREATE TABLE IF NOT EXISTS orb_sandbox_checks (name TEXT PRIMARY KEY)")
+                run=db.execute("INSERT OR IGNORE INTO orb_sandbox_checks VALUES ('card_v1')").rowcount
+        except Exception:
+            logging.warning("OrbTokenSandbox db unavailable")
+            return
+        if run:
+            asyncio.create_task(token_sandbox_check())
