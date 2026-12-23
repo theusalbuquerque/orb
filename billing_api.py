@@ -19,7 +19,17 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-router = APIRouter(prefix="/api/billing", tags=["billing"])
+from fastapi import Depends
+from orb_plan_dates import client_zone, local_zone, released
+
+async def _billing_zone(request: Request):
+    token = client_zone.set(local_zone(request.headers.get("X-Orb-Timezone")))
+    try:
+        yield
+    finally:
+        client_zone.reset(token)
+
+router = APIRouter(prefix="/api/billing", tags=["billing"], dependencies=[Depends(_billing_zone)])
 
 MP_API = "https://api.mercadopago.com"
 ASAAS_API = os.getenv("ASAAS_API_BASE_URL", "https://api.asaas.com/v3").rstrip("/")
@@ -1517,11 +1527,11 @@ def _shared_entitlements_enabled():
 
 async def _verified_shared_entitlement(identity):
     actor=str(uuid.UUID(identity["id"]))
-    raw=await _billing_rpc("orb_premium_v2_paid_entitlement",{"p_actor":actor})
+    raw=await _billing_rpc("orb_group_access_v1",{"p_actor":actor})
     if raw is None:
         return None
     try:
-        if not isinstance(raw,dict) or raw["userId"]!=actor or raw["provider"] not in ("asaas","mercadopago"):
+        if not isinstance(raw,dict) or raw["userId"]!=actor or raw["provider"] not in ("asaas","mercadopago","courtesy"):
             raise ValueError("identity/provider")
         tier=raw["tier"]
         if tier not in ("individual","duo","family") or type(raw["seats"]) is not int or raw["seats"]!={"individual":1,"duo":2,"family":7}[tier]:
@@ -1537,12 +1547,19 @@ async def _verified_shared_entitlement(identity):
         if end<=datetime.now(timezone.utc):
             return None
         cents=raw["amountCents"]
-        if type(cents) is not int or cents<=0:
+        if type(cents) is not int or (cents != 0 if raw["provider"]=="courtesy" else cents<=0):
             raise ValueError("amount")
         gid=str(uuid.UUID(raw["subscriptionId"]))
     except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
         raise HTTPException(503,detail={"code":"PREMIUM_GROUP_INVALID_ENTITLEMENT"}) from None
     owner=role=="owner"
+    if raw["provider"]=="courtesy":
+        return {"userId":actor,"premium":True,"status":"active","developer":False,
+            "premiumPlan":tier,"premiumSource":"courtesy","provider":None,
+            "groupSubscriptionId":gid,"planTier":tier,"planSeats":raw["seats"],"planRole":role,
+            "billingActive":False,"cancelAtPeriodEnd":False,"amount":0,"currency":"BRL",
+            "contractedAmount":None,"contractedInterval":None,"nextRenewalAt":None,
+            "premiumExpiresAt":None,"checkoutRef":None}
     recurring=owner and raw["status"]=="active"
     return {"userId":actor,"premium":True,"status":"active","developer":False,
         "premiumPlan":"monthly","premiumSource":"billing","provider":raw["provider"],
@@ -1703,7 +1720,7 @@ async def _group_candidate_eligible(identity):
 
 async def _group_check_invite(actor, fields):
     # Verify owner/paid plan BEFORE looking up another user's identity.
-    paid=await _billing_rpc("orb_premium_v2_paid_entitlement",{"p_actor":actor})
+    paid=await _billing_rpc("orb_group_access_v1",{"p_actor":actor})
     if (not isinstance(paid,dict) or paid.get("userId")!=actor or paid.get("role")!="owner"
         or paid.get("subscriptionId")!=fields["p_subscription"]):
         raise HTTPException(403,detail={"code":"NOT_OWNER"})
@@ -1878,6 +1895,8 @@ async def premium_plan_change_quote(body:PremiumPlanChangeQuoteRequest,authoriza
     actor=str(uuid.UUID(identity["id"]))
     if identity.get("developer"):
         raise HTTPException(409,detail={"code":"USE_SANDBOX_FOR_DEVELOPER"})
+    if not released(body.targetPlan):
+        raise HTTPException(409,detail={"code":"SHARED_NOT_RELEASED"})
     keep=None if body.retainedMemberIds is None else [str(x) for x in body.retainedMemberIds]
     if keep is not None and (len(set(keep))!=len(keep) or actor in keep
         or len(keep)>SANDBOX_TIERS[body.targetPlan]["seats"]-1):
@@ -2711,15 +2730,11 @@ def _asaas_sales_enabled():
         return False
     return True
 
-def _asaas_shared_launch_reached():
-    from datetime import timedelta
-    # Retain the existing Android launch date, with one server-side Recife clock.
-    recife = timezone(timedelta(hours=-3))
-    return datetime.now(recife) >= datetime(2027, 1, 3, 7, 0, tzinfo=recife)
+def _asaas_shared_launch_reached(plan="duo"):
+    return released(plan)
 
 def _asaas_public_plan_enabled(plan):
-    return _asaas_sales_enabled() and (plan == "individual" or
-        (plan in ("duo", "family") and _asaas_shared_launch_reached()))
+    return _asaas_sales_enabled() and released(plan)
 
 class AsaasProductionCheckoutRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")

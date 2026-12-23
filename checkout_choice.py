@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio, hashlib, os, re, secrets, time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit,parse_qs
+from orb_plan_dates import client_zone
 from mp_shared_checkout import CATALOG, actor_id, plan, require, CheckoutReview
 from mp_shared_management import selected_provider
 PROVIDERS=("asaas","mercadopago")
@@ -45,6 +46,7 @@ class Session:
     expires:float
     lock:asyncio.Lock=field(default_factory=asyncio.Lock,repr=False)
     chosen:str|None=None
+    launch_zone:object=field(default_factory=client_zone.get,repr=False)
 
 class Chooser:
     def __init__(self, *, management, rpc, verify, origin, clock=time.monotonic, switcher=None):
@@ -69,7 +71,7 @@ class Chooser:
         self.management.check_owner(identity)
         return await self.settings()
     def available(self, actor, tier, settings):
-        if tier!="individual" and not self.management.shared_released():return []
+        if tier!="individual" and not self.management.shared_released(tier):return []
         return [p for p in PROVIDERS if (p=="asaas" and p in settings[tier] and self.management.asaas_ready())
             or (p=="mercadopago" and ((p in settings[tier] and self.management.sales()) or self.management.pilot(actor,tier)))]
     async def options(self, actor, tier):
@@ -119,6 +121,7 @@ class Chooser:
         self.prune()
         s=self.sessions.get(hashlib.sha256(token.encode()).hexdigest())
         require(s is not None and s.expires>self.clock(),"SESSION_EXPIRED")
+        client_zone.set(s.launch_zone)
         return s
     async def identity(self,s):
         require(s.expires>self.clock(),"SESSION_EXPIRED")

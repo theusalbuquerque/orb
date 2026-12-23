@@ -77,7 +77,7 @@ class Management:
         require(self.enabled(),"MANAGEMENT_DISABLED")
         r=routes(await self.rpc("orb_mp_v2_routing",{}))
         return {"revision":r["revision"],"plans":[{"id":t,"priceCents":plan(t)[0],"seats":plan(t)[1],
-            "provider":r[t],"available":(t=="individual" or self.shared_released()) and
+            "provider":r[t],"available":(t=="individual" or self.shared_released(t)) and
                 (self.sales() if r[t]=="mercadopago" else self.asaas_ready())}
             for t in CATALOG],"currency":"BRL"}
 
@@ -108,7 +108,7 @@ class Management:
         require(self.enabled(),"MANAGEMENT_DISABLED")
         require(identity.get("developer") is False,"USE_SANDBOX_FOR_DEVELOPER")
         actor=actor_id(identity.get("id"));plan(tier)
-        require(tier=="individual" or self.shared_released(),"SHARED_NOT_RELEASED")
+        require(tier=="individual" or self.shared_released(tier),"SHARED_NOT_RELEASED")
         context=await self.context(actor)
         provider=selected_provider(context,tier)
         if chosen_provider is not None:
