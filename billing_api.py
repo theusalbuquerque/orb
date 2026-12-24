@@ -3975,9 +3975,22 @@ async def premium_choice_page(request:Request):
         "X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY",
         "Content-Security-Policy":"default-src 'none'; script-src 'sha256-"+digest+"'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"})
 
+def _native_checkout_auth(request, token):
+    try:
+        session=_checkout_chooser.get(token)
+    except (_MPSharedReview,ValueError,TypeError):
+        raise HTTPException(403,detail={"code":"INVALID_SESSION"}) from None
+    auth=request.headers.get("authorization","")
+    if "origin" in request.headers or not auth or not hmac.compare_digest(auth.encode(),session.authorization.encode()):
+        raise HTTPException(403,detail={"code":"INVALID_SESSION"})
+
+@router.post("/premium/native/details", include_in_schema=False)
 @router.post("/premium/choose/details")
 async def premium_choice_details(body:ChoiceTokenRequest,request:Request):
-    _choice_browser_origin(request)
+    if request.url.path.endswith("/premium/native/details"):
+        _native_checkout_auth(request,body.token)
+    else:
+        _choice_browser_origin(request)
     try:
         async with asyncio.timeout(CHECKOUT_BUDGET_SECONDS):
             info=await _checkout_chooser.describe(body.token)
@@ -5231,10 +5244,13 @@ def _direct_card_ready(request):
     except orb_token.PaymentError:
         return False
 
+@router.post("/premium/native/card", include_in_schema=False)
 @router.post("/premium/choose/card", include_in_schema=False)
 async def premium_choice_card(request:Request):
     # No Pydantic validation of payment fields: never reflect cardholder input in a 422.
-    _choice_browser_origin(request)
+    native=request.url.path.endswith("/premium/native/card")
+    if not native:
+        _choice_browser_origin(request)
     if not _direct_card_ready(request):
         raise HTTPException(503,detail={"code":"CARD_UNAVAILABLE"})
     if request.headers.get("content-type","").split(";")[0].lower()!="application/json":
@@ -5249,6 +5265,8 @@ async def premium_choice_card(request:Request):
         raw.clear()
         if not isinstance(payload,dict) or payload.get("confirm") is not True:
             raise ValueError()
+        if native:
+            _native_checkout_auth(request,payload.get("token"))
         session=_checkout_chooser.get(payload.get("token"))
     except (ValueError,TypeError,_MPSharedReview):
         raise HTTPException(400,detail={"code":"INVALID_SESSION"}) from None
