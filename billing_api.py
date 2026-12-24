@@ -1559,7 +1559,7 @@ async def _verified_shared_entitlement(identity):
             "groupSubscriptionId":gid,"planTier":tier,"planSeats":raw["seats"],"planRole":role,
             "billingActive":False,"cancelAtPeriodEnd":False,"amount":0,"currency":"BRL",
             "contractedAmount":None,"contractedInterval":None,"nextRenewalAt":None,
-            "premiumExpiresAt":None,"checkoutRef":None}
+            "premiumExpiresAt":end.isoformat() if end.year < 9999 else None,"checkoutRef":None}
     recurring=owner and raw["status"]=="active"
     return {"userId":actor,"premium":True,"status":"active","developer":False,
         "premiumPlan":"monthly","premiumSource":"billing","provider":raw["provider"],
